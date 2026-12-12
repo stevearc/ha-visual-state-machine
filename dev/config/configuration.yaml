@@ -37,6 +37,29 @@ input_boolean:
     initial: false
     icon: mdi:air-conditioner
 
+# Sensors that follow the switches and sliders here, as triggers like "Occupancy cleared" only take ones of
+# their own kind.
+template:
+  - binary_sensor:
+      - name: Living room occupancy
+        unique_id: dev_living_room_occupancy
+        device_class: occupancy
+        state: "{{ is_state('input_boolean.living_room_motion', 'on') }}"
+      - name: Hall occupancy
+        unique_id: dev_hall_occupancy
+        device_class: occupancy
+        state: "{{ is_state('input_boolean.hall_motion', 'on') }}"
+      - name: Front door
+        unique_id: dev_front_door
+        device_class: door
+        state: "{{ is_state('input_boolean.front_door', 'on') }}"
+  - sensor:
+      - name: Washer power
+        unique_id: dev_washer_power
+        device_class: power
+        unit_of_measurement: W
+        state: "{{ states('input_number.washer_power') }}"
+
 # Fake temperature sensors: move these to make the thermostats react. They start at the thermostats'
 # targets, since generic_thermostat only acts when the temperature changes.
 input_number:
@@ -64,6 +87,15 @@ input_number:
     initial: 45
     unit_of_measurement: °F
     icon: mdi:thermometer
+
+  washer_power:
+    name: Washer power
+    min: 0
+    max: 2000
+    step: 1
+    initial: 0
+    unit_of_measurement: W
+    icon: mdi:washing-machine
 
 input_button:
   doorbell:

@@ -664,6 +664,165 @@ async def main() -> None:
             finally:
                 await c.call({"type": "state_machine/delete", "machine_id": timed["id"]})
 
+            print("occupancy cleared for a while before unlocking")
+            made = await c.call({"type": "state_machine/create", "name": "Smoke test occupancy"})
+            occ, oe = made["machine"], made["entity_id"]
+            hall, living = "input_boolean.hall_motion", "input_boolean.living_room_motion"
+            sensors = ["binary_sensor.hall_occupancy", "binary_sensor.living_room_occupancy"]
+            try:
+                occ["states"][0]["name"] = "Occupied"
+                occ["states"].append({"id": "vacant", "name": "Vacant", "actions": []})
+
+                async def locked_with(behavior: str, entity_ids: list[str]) -> None:
+                    """Both occupied, then locked in Occupied, with "cleared for 2 s" leading out of it."""
+                    for e in (hall, living):
+                        await c.service("input_boolean", "turn_on", entity_id=e)
+                    cleared = {
+                        "trigger": "occupancy.cleared",
+                        "target": {"entity_id": entity_ids},
+                        "options": {"behavior": behavior, "for": {"seconds": 2}},
+                    }
+                    occ["transitions"] = [
+                        {"id": "t", "from": occ["initial_state"], "to": "vacant", "triggers": [cleared]}
+                    ]
+                    await c.call({"type": "state_machine/update", "machine_id": occ["id"], "machine": occ})
+                    await c.service("select", "select_option", entity_id=oe, option="Occupied")
+                    await c.service("state_machine", "lock", entity_id=oe)
+
+                async def clear(e: str) -> None:
+                    await c.service("input_boolean", "turn_off", entity_id=e)
+
+                async def unlock() -> None:
+                    await c.service("state_machine", "unlock", entity_id=oe)
+
+                async def occ_state() -> str:
+                    return (await c.state(oe))["state"]
+
+                await locked_with("each", sensors[:1])
+                await clear(hall)
+                await asyncio.sleep(2.4)
+                check(await occ_state() == "Occupied", "stays while locked")
+                await unlock()
+                await c.expect(oe, "Vacant", timeout=1)
+                check(True, "clear for long enough: fires on unlocking")
+
+                await locked_with("each", sensors[:1])
+                await clear(hall)
+                await asyncio.sleep(1)
+                await unlock()
+                await asyncio.sleep(0.5)
+                check(await occ_state() == "Occupied", "not clear for long enough yet: waits")
+                await c.expect(oe, "Vacant", timeout=1)
+                check(True, "for what's left of the time")
+
+                await locked_with("each", sensors[:1])
+                await clear(hall)
+                await asyncio.sleep(1)
+                await unlock()
+                await c.service("input_boolean", "turn_on", entity_id=hall)
+                await asyncio.sleep(1.5)
+                check(await occ_state() == "Occupied", "occupied again meanwhile: doesn't fire")
+
+                await locked_with("all", sensors)
+                await clear(hall)
+                await asyncio.sleep(2.4)
+                await unlock()
+                await asyncio.sleep(0.5)
+                check(await occ_state() == "Occupied", "all: waits for the other sensor")
+                await clear(living)
+                await c.expect(oe, "Vacant", timeout=3)
+                check(True, "all: fires once both have been clear")
+
+                await locked_with("all", sensors)
+                await clear(hall)
+                await asyncio.sleep(1.2)
+                await clear(living)
+                await asyncio.sleep(1.2)
+                await unlock()
+                await asyncio.sleep(0.3)
+                check(await occ_state() == "Occupied", "all: counts from the last one to clear")
+                await c.expect(oe, "Vacant", timeout=1)
+                check(True, "all: then fires")
+
+                await locked_with("first", sensors)
+                await clear(hall)
+                await asyncio.sleep(2.4)
+                await unlock()
+                await c.expect(oe, "Vacant", timeout=1)
+                check(True, "first: one is enough")
+
+                print("other triggers with a duration, held before unlocking")
+
+                async def door(on: bool) -> None:
+                    await c.service("input_boolean", "turn_on" if on else "turn_off", entity_id="input_boolean.front_door")
+
+                async def power(watts: int) -> None:
+                    await c.service("input_number", "set_value", entity_id="input_number.washer_power", value=watts)
+
+                async def lock_with(trigger: dict) -> None:
+                    occ["transitions"] = [
+                        {"id": "t", "from": occ["initial_state"], "to": "vacant", "triggers": [trigger]}
+                    ]
+                    await c.call({"type": "state_machine/update", "machine_id": occ["id"], "machine": occ})
+                    await c.service("select", "select_option", entity_id=oe, option="Occupied")
+                    await c.service("state_machine", "lock", entity_id=oe)
+
+                two = {"seconds": 2}
+                await door(True)
+                await lock_with({"trigger": "door.closed", "target": {"entity_id": "binary_sensor.front_door"},
+                                 "options": {"behavior": "each", "for": two}})
+                await door(False)
+                await asyncio.sleep(2.4)
+                await unlock()
+                await c.expect(oe, "Vacant", timeout=1)
+                check(True, "door closed: fires on unlocking")
+
+                for name, trigger in (
+                    ("numeric state", {"trigger": "numeric_state", "entity_id": "sensor.washer_power", "below": 5, "for": two}),
+                    ("power crossed threshold", {
+                        "trigger": "power.crossed_threshold",
+                        "target": {"entity_id": "sensor.washer_power"},
+                        "options": {"behavior": "each", "for": two,
+                                    "threshold": {"type": "below", "value": {"number": 5, "unit_of_measurement": "W"}}},
+                    }),
+                ):
+                    await power(500)
+                    await lock_with(trigger)
+                    await power(1)
+                    await asyncio.sleep(2.4)
+                    await unlock()
+                    await c.expect(oe, "Vacant", timeout=1)
+                    check(True, f"{name}: fires on unlocking")
+
+                    await power(500)
+                    await lock_with(trigger)
+                    await power(1)
+                    await asyncio.sleep(1.5)
+                    await power(2)  # still below: only the last reading's time is known
+                    await unlock()
+                    await asyncio.sleep(1)
+                    await power(3)
+                    check(await occ_state() == "Occupied", f"{name}: counts from the last reading")
+                    await c.expect(oe, "Vacant", timeout=1.5)
+                    check(True, f"{name}: readings that stay below don't start it over")
+
+                    await power(500)
+                    await lock_with(trigger)
+                    await power(1)
+                    await asyncio.sleep(1)
+                    await unlock()
+                    await power(500)
+                    await asyncio.sleep(0.3)
+                    await power(1)
+                    await asyncio.sleep(1.2)
+                    check(await occ_state() == "Occupied", f"{name}: going above cancels it")
+                    await c.expect(oe, "Vacant", timeout=2)
+                    check(True, f"{name}: and HA's trigger takes over")
+            finally:
+                await c.call({"type": "state_machine/delete", "machine_id": occ["id"]})
+                for e in (hall, living):
+                    await c.service("input_boolean", "turn_off", entity_id=e)
+
             print("export, import and duplicate")
             saved = (await c.call({"type": "state_machine/get", "machine_id": machine["id"]}))["machine"]
             definition = {k: v for k, v in saved.items() if k != "id"}

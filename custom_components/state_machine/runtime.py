@@ -8,8 +8,8 @@ whose conditions hold is taken at once, and so on from the next state. See _sett
 conditions pass, the machine leaves the state (stopping any of its actions still running), enters the
 target state, attaches the target's outgoing triggers, and then runs the target's actions.
 
-A state trigger with a duration ("changed to off, for 30 min") also counts time from before the state was
-entered: see _held_triggers.
+A trigger with a duration ("changed to off, for 30 min", "occupancy cleared for 10 min") also counts time from
+before the state was entered, or the machine unlocked: see _held_triggers.
 
 A transition with "after" fires once the machine has been in the state that long, counted from when the
 state was entered (entered_at, which the entity keeps over restarts): see _after_timers.
@@ -25,18 +25,26 @@ from collections.abc import Callable
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
 import logging
 from typing import Any
 
 from homeassistant.core import CALLBACK_TYPE, Context, HomeAssistant, State, callback
+from homeassistant.exceptions import ConditionError
 from homeassistant.helpers import condition as condition_helper
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers import template
 from homeassistant.helpers import trigger as trigger_helper
-from homeassistant.helpers.event import async_call_later, process_state_match
+from homeassistant.helpers.event import (
+    async_call_later,
+    async_track_state_change_event,
+    process_state_match,
+)
 from homeassistant.helpers.script import Script, script_stack_cv
+from homeassistant.helpers.target import TargetSelection, async_extract_referenced_entity_ids
 from homeassistant.helpers.trace import TraceElement, trace_append_element, trace_get, trace_path
+from homeassistant.loader import async_get_integration
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, PANEL_URL_PATH, actions_issue_id, loop_issue_id
@@ -47,6 +55,15 @@ _LOGGER = logging.getLogger(__package__)
 
 # A chain of check-on-enter transitions longer than this is treated as a loop, even without a repeat.
 MAX_CHAIN = 50
+
+
+@dataclass
+class _Held:
+    """Something a trigger with a duration counts on that held already: see MachineRunner._held_triggers."""
+
+    since: datetime  # it has held at least since then
+    still: Callable[[], State | None]  # the state to fire with, or None once it no longer holds
+    watch: set[str]  # the entities it depends on
 
 
 @dataclass
@@ -544,7 +561,7 @@ class MachineRunner:
             )
             if remove is not None:
                 removers.append(remove)
-            removers.extend(self._held_triggers(t, generation))
+            removers.extend(await self._held_triggers(t, generation))
         removers.extend(self._after_timers(state_id, transitions, generation))
 
         def detach() -> None:
@@ -583,64 +600,219 @@ class MachineRunner:
 
         return fire
 
-    def _held_triggers(self, t: _Transition, generation: int) -> list[CALLBACK_TYPE]:
-        """Fire "changed to X, for N" state triggers whose entity was already X on entering the state.
+    async def _held_triggers(self, t: _Transition, generation: int) -> list[CALLBACK_TYPE]:
+        """Fire "became X, for N" triggers whose entity was already X on entering the state.
 
-        HA's state trigger only starts counting at a change it sees, so an entity that changed to X before
-        the state was entered would never fire it. In a state machine "for N" means "has been X for N":
-        so for each such entity, wait out what's left of N since it last changed, and if it still hasn't
-        changed by then, fire as the trigger would have. A change in the meantime is the trigger's own
-        business. Triggers with a "from" are left alone: what the entity changed from isn't known.
+        HA's triggers only start counting at a change they see, so an entity that became X before the state
+        was entered (or while the machine was locked) would never fire them. In a state machine "for N" means
+        "has been X for N": so wait out what's left of N, and if it's X all that time, fire as the trigger
+        would have. Once it isn't, the rest is the trigger's own business.
+
+        Covers the state and numeric_state triggers, and all of HA's entity triggers with a duration
+        (occupancy.cleared, door.opened, power.crossed_threshold, ...). HA doesn't keep since when a number
+        has been past a limit, or an attribute had its value, only when it last changed: those count from
+        there, so they can fire late (by N at most), but not early.
+
+        Not covered: the state trigger with a "from" (what the entity changed from isn't known) or on an
+        attribute, template triggers and device triggers.
         """
         removers: list[CALLBACK_TYPE] = []
         action = self._make_action(t, generation)
         for idx, trig in enumerate(t.config.triggers):
-            if trig.get("trigger", trig.get("platform")) != "state" or not trig.get("enabled", True):
+            if not trig.get("enabled", True):
                 continue
-            if trig.get("for") is None or trig.get("attribute") is not None:
+            key = trig.get("trigger", trig.get("platform"))
+            duration = (trig.get("options") or {}).get("for") if "." in key else trig.get("for")
+            if not duration:
                 continue
-            if trig.get("from") is not None or trig.get("not_from") is not None:
-                continue
-            if trig.get("to") is not None:
-                matches = process_state_match(trig["to"])
-            elif trig.get("not_to") is not None:
-                matches = process_state_match(trig["not_to"], invert=True)
-            else:
-                continue  # any change: nothing to have been in
             try:
-                period = cv.positive_time_period(template.render_complex(trig["for"], {}))
+                period = cv.positive_time_period(template.render_complex(duration, {}))
             except Exception:  # noqa: BLE001 - a template HA would also fail to render
                 continue
-            for entity_id in cv.ensure_list(trig["entity_id"]):
-                state = self.hass.states.get(entity_id)
-                if state is None or not matches(state.state):
-                    continue
-                left = (state.last_changed + period - dt_util.utcnow()).total_seconds()
-                fire = self._fire_held(action, trig, idx, state, period)
-                removers.append(async_call_later(self.hass, max(left, 0), fire))
+            if not period:
+                continue
+            if key == "state":
+                held = self._held_state_trigger(trig)
+            elif key == "numeric_state":
+                held = self._held_numeric_trigger(trig)
+            elif "." in key:
+                held = await self._held_entity_trigger(key, trig)
+            else:
+                continue
+            removers.extend(self._wait_held(action, key, trig, idx, h, period) for h in held)
         return removers
 
-    def _fire_held(self, action, trig: dict[str, Any], idx: int, since: State, period: timedelta):
+    def _held_state_trigger(self, trig: dict[str, Any]) -> list[_Held]:
+        if trig.get("attribute") is not None:
+            return []
+        if trig.get("from") is not None or trig.get("not_from") is not None:
+            return []
+        if trig.get("to") is not None:
+            matches = process_state_match(trig["to"])
+        elif trig.get("not_to") is not None:
+            matches = process_state_match(trig["not_to"], invert=True)
+        else:
+            return []  # any change: nothing to have been in
+
+        def still(start: State) -> State | None:
+            # Any change, even to another state that matches, starts HA's count over.
+            state = self.hass.states.get(start.entity_id)
+            return state if state is not None and state.last_changed == start.last_changed else None
+
+        states = (self.hass.states.get(e) for e in cv.ensure_list(trig["entity_id"]))
+        return [
+            _Held(s.last_changed, partial(still, s), {s.entity_id})
+            for s in states
+            if s is not None and matches(s.state)
+        ]
+
+    def _held_numeric_trigger(self, trig: dict[str, Any]) -> list[_Held]:
+        above, below = trig.get("above"), trig.get("below")
+        value_template, attribute = trig.get("value_template"), trig.get("attribute")
+        limits = self._entities_in([above, below])
+
+        def still(entity_id: str) -> State | None:
+            try:
+                holds = condition_helper.async_numeric_state(
+                    self.hass, entity_id, below, above, value_template, None, attribute
+                )
+            except ConditionError:  # not a number, or unavailable
+                return None
+            return self.hass.states.get(entity_id) if holds else None
+
+        held = []
+        for entity_id in cv.ensure_list(trig["entity_id"]):
+            if (state := still(entity_id)) is None:
+                continue
+            state_only = value_template is None and attribute is None
+            since = state.last_changed if state_only else state.last_updated
+            held.append(_Held(self._latest(since, limits), partial(still, entity_id), {entity_id, *limits}))
+        return held
+
+    async def _held_entity_trigger(self, key: str, trig: dict[str, Any]) -> list[_Held]:
+        """For triggers like occupancy.cleared, which count for each entity, or for the first or all of them."""
+        if not trig.get("target"):
+            return []
+        options = trig.get("options") or {}
+        domain, _, name = key.partition(".")
+        platform = await (await async_get_integration(self.hass, domain)).async_get_platform("trigger")
+        if not hasattr(platform, "async_get_triggers"):
+            return []
+        trigger_cls = (await platform.async_get_triggers(self.hass)).get(name)
+        base = trigger_helper.EntityTriggerBase
+        if trigger_cls is None or not issubclass(trigger_cls, base):
+            return []
+        if trigger_cls.is_valid_state is base.is_valid_state:
+            return []  # any change: nothing to have been in
+        # Only to ask it which entities and states it takes: HA attaches its own.
+        trigger = trigger_cls(
+            self.hass, trigger_helper.TriggerConfig(key=key, target=trig["target"], options=options)
+        )
+        selected = async_extract_referenced_entity_ids(
+            self.hass,
+            TargetSelection(trig["target"]),
+            expand_group=False,
+            primary_entities_only=trigger._primary_entities_only,  # noqa: SLF001
+        )
+        entity_ids = trigger.entity_filter(selected.referenced | selected.indirectly_referenced)
+        limits = self._entities_in(options)
+        state_only = issubclass(
+            trigger_cls,
+            (
+                trigger_helper.EntityTargetStateTriggerBase,
+                trigger_helper.EntityTransitionTriggerBase,
+                trigger_helper.EntityOriginStateTriggerBase,
+                trigger_helper.EntityNumericalStateTriggerBase,
+            ),
+        )
+
+        def since(state: State) -> datetime:
+            """When it last changed, in any way that could have made it match."""
+            spec = trigger._domain_specs[state.domain]  # noqa: SLF001
+            # Binary sensors have nothing but their state; other triggers may look at attributes.
+            by_state = state.domain == "binary_sensor" or (state_only and spec.value_source is None)
+            return self._latest(state.last_changed if by_state else state.last_updated, limits)
+
+        def matching(ids: set[str]) -> list[State]:
+            states = (self.hass.states.get(e) for e in ids)
+            return [s for s in states if s is not None and trigger.count_matches([s.entity_id])[0]]
+
+        def still_any(ids: set[str]) -> State | None:
+            return max(matching(ids), key=since, default=None)
+
+        def still_all() -> State | None:
+            matches, included = trigger.count_matches(entity_ids)
+            return still_any(entity_ids) if matches == included else None
+
+        watch = entity_ids | limits
+        match options.get("behavior"):
+            case "all":
+                return [_Held(since(s), still_all, watch)] if (s := still_all()) else []
+            case "first":
+                if not (states := matching(entity_ids)):
+                    return []
+                return [_Held(min(since(s) for s in states), partial(still_any, entity_ids), watch)]
+        return [
+            _Held(since(s), partial(still_any, {s.entity_id}), {s.entity_id, *limits})
+            for s in matching(entity_ids)
+        ]
+
+    def _entities_in(self, config: Any) -> set[str]:
+        """The entities in a trigger's options: limits can be another entity's value."""
+        if isinstance(config, dict):
+            config = list(config.values())
+        if isinstance(config, list):
+            return {e for item in config for e in self._entities_in(item)}
+        return {config} if isinstance(config, str) and self.hass.states.get(config) else set()
+
+    def _latest(self, since: datetime, limits: set[str]) -> datetime:
+        """since, or when one of the limits changed if that's later."""
+        states = (self.hass.states.get(e) for e in limits)
+        return max([since, *(s.last_updated for s in states if s is not None)])
+
+    def _wait_held(
+        self, action, key: str, trig: dict[str, Any], idx: int, held: _Held, period: timedelta
+    ) -> CALLBACK_TYPE:
+        """Fire once it has held for the period, unless it stops holding first."""
+        removers: list[CALLBACK_TYPE] = []
+
+        @callback
+        def cancel() -> None:
+            while removers:
+                removers.pop()()
+
+        @callback
+        def changed(_event: Any) -> None:
+            if held.still() is None:
+                cancel()
+
         @callback
         def fire(_now: datetime) -> None:
-            current = self.hass.states.get(since.entity_id)
-            if current is None or current.last_changed != since.last_changed:
-                return  # it changed: HA's trigger counts from there
+            current = held.still()
+            cancel()
+            if current is None:
+                return
             trigger = {
                 "id": trig.get("id", str(idx)),
                 "idx": str(idx),
                 "alias": trig.get("alias"),
-                "platform": "state",
-                "entity_id": since.entity_id,
+                "platform": key,
+                "entity_id": current.entity_id,
                 "from_state": None,
                 "to_state": current,
                 "for": period,
-                "attribute": None,
-                "description": f"state of {since.entity_id}",
+                "description": f"state of {current.entity_id}",
             }
+            if key == "state":
+                trigger["attribute"] = None
+            elif key == "numeric_state":
+                trigger |= {"above": trig.get("above"), "below": trig.get("below")}
             self.hass.async_create_task(action({"trigger": trigger}, Context()))
 
-        return fire
+        left = (held.since + period - dt_util.utcnow()).total_seconds()
+        removers.append(async_track_state_change_event(self.hass, held.watch, changed))
+        removers.append(async_call_later(self.hass, max(left, 0), fire))
+        return cancel
 
     def _make_action(self, t: _Transition, generation: int):
         async def action(run_variables: dict[str, Any], context: Context | None = None) -> None:
