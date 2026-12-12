@@ -41,10 +41,11 @@ page.on("console", (m) => {
   if (m.type() === "error") console.log(`  console: ${m.text()}`);
 });
 page.on("dialog", (d) => d.accept());
-await page.addInitScript((t) => localStorage.setItem("hassTokens", JSON.stringify(t)), {
+const tokens = {
   hassUrl: base, clientId: `${base}/`, access_token, refresh_token, token_type: "Bearer",
   expires_in: 1800, expires: Date.now() + 1800 * 1000,
-});
+};
+await page.addInitScript((t) => localStorage.setItem("hassTokens", JSON.stringify(t)), tokens);
 
 const node = (name) => page.locator("sm-graph g.node", { has: page.locator(`text="${name}"`) }).first();
 async function center(locator) {
@@ -456,6 +457,34 @@ try {
   check(true, "bad YAML is reported");
   await page.goto(`${base}/state-machines/edit/${machineId}`);
   await node("Idle").waitFor();
+
+  console.log("coming back to a tab hidden for a while, with the network not up yet");
+  {
+    const tab = await browser.newPage();
+    await tab.clock.install();
+    await tab.addInitScript((t) => {
+      localStorage.setItem("hassTokens", JSON.stringify(t));
+      let hidden = false;
+      Object.defineProperty(document, "hidden", { get: () => hidden });
+      window.setHidden = (h) => {
+        hidden = h;
+        document.dispatchEvent(new Event("visibilitychange"));
+      };
+    }, tokens);
+    await tab.goto(`${base}/state-machines/edit/${machineId}`);
+    await tab.locator("sm-machine-editor .title-input").waitFor();
+    await tab.evaluate(() => window.setHidden(true));
+    await tab.clock.runFor(301_000); // HA removes the panel and disconnects after 5 minutes
+    await tab.locator("sm-machine-editor").waitFor({ state: "detached" });
+    await tab.context().setOffline(true);
+    await tab.evaluate(() => window.setHidden(false));
+    await tab.locator("sm-machine-editor").waitFor({ state: "attached" });
+    await tab.waitForTimeout(1000);
+    await tab.context().setOffline(false);
+    await tab.locator("sm-machine-editor .title-input").waitFor({ timeout: 15000 });
+    check(true, "the editor loads once reconnected");
+    await tab.close();
+  }
 
   console.log("delete from the editor");
   await page.locator('.toolbar sm-popup .icon-btn[title="More"]').click();

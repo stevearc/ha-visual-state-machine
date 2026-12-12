@@ -113,8 +113,8 @@ export class SmMachineEditor extends LitElement {
     window.addEventListener("beforeunload", this.onBeforeUnload);
     // Capturing, to see a click on a link (HA's sidebar, say) before HA's own handler navigates.
     window.addEventListener("click", this.onNavigationClick, true);
-    // HA detaches a panel while its tab is hidden for a while and later puts the same element back;
-    // the first time, load() starts watching instead.
+    // Only if this element is put back after being detached: the first time, load() starts watching instead.
+    // (After its tab was hidden for a while, HA makes a new element, which loads the machine again.)
     if (this.machine) this.watch();
   }
 
@@ -183,14 +183,16 @@ export class SmMachineEditor extends LitElement {
       () => (this.editorsReady = true),
       (err) => (this.error = errorMessage(err)),
     );
+    const machineId = this.machineId;
     try {
-      const res = await getMachine(this.hass, this.machineId);
+      const res = await getMachine(this.hass, machineId);
+      if (machineId !== this.machineId) return;
       this.machine = res.machine;
       this.setSaved(res.machine);
       this.entityId = res.entity_id;
-      this.watch();
+      if (this.isConnected) this.watch();
     } catch (err) {
-      this.loadError = errorMessage(err);
+      if (machineId === this.machineId) this.loadError = errorMessage(err);
     }
   }
 

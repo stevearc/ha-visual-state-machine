@@ -62,11 +62,44 @@ export interface MachineResult {
   entity_id: string | null;
 }
 
+/** The code of the error HA's connection rejects commands with when it's down or drops. */
+const ERR_CONNECTION_LOST = 3;
+
+/**
+ * Sends a command that only reads, again after reconnecting if the connection is lost. HA closes the
+ * connection while its tab is hidden for a while, and on coming back the panel loads before it's up again.
+ */
+async function read<T>(hass: HomeAssistant, msg: Record<string, unknown>): Promise<T> {
+  for (;;) {
+    try {
+      return await hass.callWS<T>(msg);
+    } catch (err) {
+      if ((err as { error?: { code?: unknown } })?.error?.code !== ERR_CONNECTION_LOST) throw err;
+      await reconnected(hass, err);
+    }
+  }
+}
+
+/** Resolves once connected; rejects with `err` if HA gives up reconnecting. */
+function reconnected({ connection }: HomeAssistant, err: unknown): Promise<void> {
+  if (connection.connected) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const stop = () => {
+      connection.removeEventListener("ready", onReady);
+      connection.removeEventListener("reconnect-error", onError);
+    };
+    const onReady = () => (stop(), resolve());
+    const onError = () => (stop(), reject(err));
+    connection.addEventListener("ready", onReady);
+    connection.addEventListener("reconnect-error", onError);
+  });
+}
+
 export const listMachines = (hass: HomeAssistant) =>
-  hass.callWS<{ machines: MachineSummary[] }>({ type: "state_machine/list" });
+  read<{ machines: MachineSummary[] }>(hass, { type: "state_machine/list" });
 
 export const getMachine = (hass: HomeAssistant, machineId: string) =>
-  hass.callWS<MachineResult>({ type: "state_machine/get", machine_id: machineId });
+  read<MachineResult>(hass, { type: "state_machine/get", machine_id: machineId });
 
 export const createMachine = (hass: HomeAssistant, name: string) =>
   hass.callWS<MachineResult>({ type: "state_machine/create", name });
@@ -79,8 +112,10 @@ export const deleteMachine = (hass: HomeAssistant, machineId: string) =>
 
 export const newId = () => Math.random().toString(16).slice(2, 14).padEnd(12, "0");
 
+/** Errors come from HA's backend (`message`) or its connection (`error.message`, e.g. "Connection lost"). */
 export function errorMessage(err: unknown): string {
-  return String((err as { message?: string })?.message ?? err);
+  const e = err as { message?: string; error?: { message?: string } } | undefined;
+  return String(e?.message ?? e?.error?.message ?? err);
 }
 
 export interface ActivityEntry {
@@ -243,13 +278,11 @@ export interface Trace extends TraceSummary {
 }
 
 export const listTraces = (hass: HomeAssistant, machineId: string, stateId?: string) =>
-  hass
-    .callWS<{ traces: TraceSummary[] }>({
-      type: "state_machine/trace/list",
-      machine_id: machineId,
-      ...(stateId ? { state_id: stateId } : {}),
-    })
-    .then((r) => r.traces);
+  read<{ traces: TraceSummary[] }>(hass, {
+    type: "state_machine/trace/list",
+    machine_id: machineId,
+    ...(stateId ? { state_id: stateId } : {}),
+  }).then((r) => r.traces);
 
 export const getTrace = (hass: HomeAssistant, machineId: string, runId: string) =>
-  hass.callWS<Trace>({ type: "state_machine/trace/get", machine_id: machineId, run_id: runId });
+  read<Trace>(hass, { type: "state_machine/trace/get", machine_id: machineId, run_id: runId });

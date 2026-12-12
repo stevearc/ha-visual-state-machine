@@ -19,6 +19,10 @@ export interface HassEntityRegistryEntry {
 }
 
 export interface HassConnection {
+  connected: boolean;
+  /** "ready": (re)connected. "reconnect-error": gave up reconnecting, as the login is no longer valid. */
+  addEventListener(event: "ready" | "reconnect-error", callback: () => void): void;
+  removeEventListener(event: "ready" | "reconnect-error", callback: () => void): void;
   subscribeMessage<T>(
     callback: (message: T) => void,
     msg: Record<string, unknown>,
