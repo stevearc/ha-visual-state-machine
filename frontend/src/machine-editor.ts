@@ -21,6 +21,7 @@ import {
   subscribeActivity,
 } from "./api";
 import { describeTransition } from "./describe";
+import { clearDraft, storeDraft, takeDraft } from "./drafts";
 import { durationSeconds, renderDurationInput } from "./duration";
 import "./activity-panel";
 import "./graph-view";
@@ -79,6 +80,8 @@ export class SmMachineEditor extends LitElement {
   @state() private selection: Selection = null;
   @state() private error?: string;
   @state() private loadError?: string;
+  /** The unsaved changes were restored from a draft; conflict: the saved machine had changed since. */
+  @state() private restored?: { conflict: boolean; base: string };
   @state() private editorsReady = false;
   @state() private saving = false;
   /** The side panel shows the activity log instead of the selection's details. */
@@ -111,6 +114,9 @@ export class SmMachineEditor extends LitElement {
     super.connectedCallback();
     window.addEventListener("keydown", this.onKeyDown);
     window.addEventListener("beforeunload", this.onBeforeUnload);
+    // A hidden tab can be dropped without any further event.
+    window.addEventListener("pagehide", this.keepDraft);
+    document.addEventListener("visibilitychange", this.onVisibilityChange);
     // Capturing, to see a click on a link (HA's sidebar, say) before HA's own handler navigates.
     window.addEventListener("click", this.onNavigationClick, true);
     // Only if this element is put back after being detached: the first time, load() starts watching instead.
@@ -122,6 +128,9 @@ export class SmMachineEditor extends LitElement {
     super.disconnectedCallback();
     window.removeEventListener("keydown", this.onKeyDown);
     window.removeEventListener("beforeunload", this.onBeforeUnload);
+    window.removeEventListener("pagehide", this.keepDraft);
+    document.removeEventListener("visibilitychange", this.onVisibilityChange);
+    this.keepDraft();
     window.removeEventListener("click", this.onNavigationClick, true);
     this.unwatch();
   }
@@ -133,8 +142,37 @@ export class SmMachineEditor extends LitElement {
     if (!url) return;
     ev.preventDefault();
     ev.stopPropagation();
-    if (confirm("Discard unsaved changes?")) navigate(url.pathname + url.search + url.hash);
+    if (!confirm("Discard unsaved changes?")) return;
+    this.discard();
+    navigate(url.pathname + url.search + url.hash);
   };
+
+  private onVisibilityChange = () => {
+    if (document.hidden) this.keepDraft();
+  };
+
+  /** Keeps the unsaved changes, if any, for the next editor of this machine to restore. */
+  private keepDraft = () => {
+    if (!this.machine || !this.saved) return;
+    const { machine, saved, restored } = this;
+    // After a conflict, the base stays the older one: restoring again should warn again.
+    if (this.dirty) storeDraft(machine.id, { machine, base: restored?.conflict ? restored.base : saved.json });
+    else clearDraft(machine.id);
+  };
+
+  private restoreDraft(): void {
+    const saved = this.saved!;
+    const draft = takeDraft(saved.machine.id);
+    if (!draft || canonical(draft.machine) === saved.json) return;
+    this.machine = draft.machine;
+    this.restored = { conflict: draft.base !== saved.json, base: draft.base };
+  }
+
+  private discard(): void {
+    this.machine = this.saved!.machine;
+    this.selection = null;
+    this.restored = undefined;
+  }
 
   /** Follows the running machine: for the activity panel, and so the graph can flash transitions. */
   private unsubscribe?: Promise<() => Promise<void>>;
@@ -171,7 +209,9 @@ export class SmMachineEditor extends LitElement {
   }
 
   private async load(): Promise<void> {
+    this.keepDraft(); // of the machine shown until now
     this.machine = undefined;
+    this.restored = undefined;
     this.selection = null;
     this.showActivity = false;
     this.traceRun = undefined;
@@ -189,6 +229,7 @@ export class SmMachineEditor extends LitElement {
       if (machineId !== this.machineId) return;
       this.machine = res.machine;
       this.setSaved(res.machine);
+      this.restoreDraft();
       this.entityId = res.entity_id;
       if (this.isConnected) this.watch();
     } catch (err) {
@@ -204,6 +245,8 @@ export class SmMachineEditor extends LitElement {
     try {
       const res = await updateMachine(this.hass, sent);
       this.setSaved(res.machine);
+      this.restored = undefined;
+      clearDraft(sent.id);
       // Edits are new objects (see patch), so this tells whether anything was edited during the save; if
       // so, keep those edits (still unsaved) rather than the saved version.
       if (this.machine === sent) this.machine = res.machine;
@@ -217,7 +260,10 @@ export class SmMachineEditor extends LitElement {
   }
 
   private back(): void {
-    if (this.dirty && !confirm("Discard unsaved changes?")) return;
+    if (this.dirty) {
+      if (!confirm("Discard unsaved changes?")) return;
+      this.discard();
+    }
     navigate(PANEL_PATH);
   }
 
@@ -361,6 +407,14 @@ export class SmMachineEditor extends LitElement {
       ${this.renderToolbar()}
       ${this.error
         ? html`<ha-alert alert-type="error" class="banner">${this.error}</ha-alert>`
+        : nothing}
+      ${this.restored && this.dirty
+        ? html`<ha-alert alert-type=${this.restored.conflict ? "warning" : "info"} class="banner restored">
+            ${this.restored.conflict
+              ? "Restored your unsaved changes, but this state machine was also changed elsewhere. Saving replaces those changes with yours."
+              : "Restored your unsaved changes."}
+            <button slot="action" class="btn" @click=${this.discard}>Discard</button>
+          </ha-alert>`
         : nothing}
       ${runError && !this.dirty
         ? html`<ha-alert alert-type="warning" class="banner">Not running: ${runError}</ha-alert>`

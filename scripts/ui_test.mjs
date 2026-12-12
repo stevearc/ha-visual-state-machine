@@ -483,6 +483,50 @@ try {
     await tab.context().setOffline(false);
     await tab.locator("sm-machine-editor .title-input").waitFor({ timeout: 15000 });
     check(true, "the editor loads once reconnected");
+
+    const name = tab.locator("sm-machine-editor .title-input");
+    const restored = tab.locator("sm-machine-editor .restored");
+    const hideAndReturn = async (whileHidden) => {
+      await tab.evaluate(() => window.setHidden(true));
+      await tab.clock.runFor(301_000);
+      await tab.locator("sm-machine-editor").waitFor({ state: "detached" });
+      whileHidden?.();
+      await tab.evaluate(() => window.setHidden(false));
+      await name.waitFor({ timeout: 15000 });
+    };
+    const { machine } = ws({ type: "state_machine/get", machine_id: machineId });
+    await hideAndReturn();
+    check((await restored.count()) === 0, "nothing to restore without unsaved changes");
+    await name.fill("Unsaved name");
+    await hideAndReturn();
+    check((await name.inputValue()) === "Unsaved name", "unsaved changes are restored");
+    check(!(await restored.innerText()).includes("elsewhere"), "with a notice");
+    await tab.screenshot({ path: `${outDir}/ui_test_restored.png` });
+    await hideAndReturn(() =>
+      ws({ type: "state_machine/update", machine_id: machineId, machine: { ...machine, name: "Changed elsewhere" } }),
+    );
+    check((await name.inputValue()) === "Unsaved name", "also if the machine was changed elsewhere");
+    check((await restored.innerText()).includes("elsewhere"), "which the notice says");
+    await hideAndReturn();
+    check((await restored.innerText()).includes("elsewhere"), "and still says the next time");
+    await tab.screenshot({ path: `${outDir}/ui_test_conflict.png` });
+    await restored.locator("button").click();
+    check((await name.inputValue()) === "Changed elsewhere", "Discard goes back to the saved machine");
+    await name.fill("Dropped name");
+    tab.once("dialog", (d) => d.accept());
+    await tab.locator('sm-machine-editor .toolbar .icon-btn[title="Back"]').click();
+    await tab.waitForURL(/\/state-machines$/);
+    await tab.goto(`${base}/state-machines/edit/${machineId}`);
+    await name.waitFor();
+    check((await name.inputValue()) === "Changed elsewhere", "changes discarded on leaving aren't restored");
+    await name.fill("Saved name");
+    await hideAndReturn();
+    await tab.locator("sm-machine-editor .toolbar .btn.primary").click();
+    await tab.locator("sm-machine-editor .toolbar .btn.primary", { hasText: "Saved" }).waitFor();
+    check((await restored.count()) === 0, "saving restored changes clears the notice");
+    check(ws({ type: "state_machine/get", machine_id: machineId }).machine.name === "Saved name", "and stores them");
+    await hideAndReturn();
+    check((await restored.count()) === 0, "and they aren't restored again");
     await tab.close();
   }
 
