@@ -1,0 +1,24 @@
+turn_on:
+  target:
+    entity:
+      integration: state_machine
+      domain: select
+turn_off:
+  target:
+    entity:
+      integration: state_machine
+      domain: select
+lock:
+  target:
+    entity:
+      integration: state_machine
+      domain: select
+  fields:
+    duration:
+      selector:
+        duration:
+unlock:
+  target:
+    entity:
+      integration: state_machine
+      domain: select

@@ -1,0 +1,709 @@
+"""Runs one state machine.
+
+Only the transitions leaving the current state, and the "any state" transitions not targeting it, have
+their triggers attached.
+
+On entering a state, its "check on enter" transitions (then the any-state ones) are checked too: the first
+whose conditions hold is taken at once, and so on from the next state. See _settle. When one fires and its
+conditions pass, the machine leaves the state (stopping any of its actions still running), enters the
+target state, attaches the target's outgoing triggers, and then runs the target's actions.
+
+A state trigger with a duration ("changed to off, for 30 min") also counts time from before the state was
+entered: see _held_triggers.
+
+A transition with "after" fires once the machine has been in the state that long, counted from when the
+state was entered (entered_at, which the entity keeps over restarts): see _after_timers.
+
+A locked machine stays in its state: no triggers are attached and nothing moves it (its actions keep
+running). Unlocking checks the check-on-enter transitions, to catch up with what changed meanwhile.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+import logging
+from typing import Any
+
+from homeassistant.core import CALLBACK_TYPE, Context, HomeAssistant, State, callback
+from homeassistant.helpers import condition as condition_helper
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers import template
+from homeassistant.helpers import trigger as trigger_helper
+from homeassistant.helpers.event import async_call_later, process_state_match
+from homeassistant.helpers.script import Script, script_stack_cv
+from homeassistant.helpers.trace import TraceElement, trace_append_element, trace_get, trace_path
+from homeassistant.util import dt as dt_util
+
+from .const import DOMAIN, PANEL_URL_PATH, actions_issue_id, loop_issue_id
+from .traces import StateTrace, TraceStore
+from .validation import ANY_STATE, ValidatedMachine, ValidatedState, ValidatedTransition
+
+_LOGGER = logging.getLogger(__package__)
+
+# A chain of check-on-enter transitions longer than this is treated as a loop, even without a repeat.
+MAX_CHAIN = 50
+
+
+@dataclass
+class _Transition:
+    config: ValidatedTransition
+    conditions: Any  # ConditionsChecker, or None when there are no conditions
+
+
+@dataclass
+class _ActionRun:
+    state_id: str
+    stopped: bool = False
+
+
+@dataclass
+class _Settled:
+    """Where a chain of check-on-enter transitions ended."""
+
+    state_id: str
+    transition_id: str | None = None  # the last one taken; None if none was
+    variables: dict[str, Any] | None = None
+
+    @property
+    def moved(self) -> bool:
+        return self.transition_id is not None
+
+
+@dataclass
+class StateChange:
+    """What the entity needs to show after a transition."""
+
+    state_id: str | None
+    previous_state_id: str | None
+    transition_id: str | None
+    context: Context | None
+
+
+class MachineRunner:
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        machine: ValidatedMachine,
+        on_change: Callable[[StateChange], None],
+        activity: Callable[[dict[str, Any]], None],
+        traces: TraceStore,
+    ) -> None:
+        self.hass = hass
+        self.machine = machine
+        self._on_change = on_change
+        self._activity = activity
+        self._traces = traces
+        # The state whose failed actions are reported in Repairs: its next clean run clears it.
+        self._failed_state: str | None = None
+        # The current state's action run, so leaving the state can mark it stopped.
+        self._run: _ActionRun | None = None
+        self._logger = _LOGGER.getChild(machine.id)
+        self._scripts: dict[str, Script] = {}
+        self._transitions: dict[str, list[_Transition]] = {}
+        self._detach: CALLBACK_TYPE | None = None
+        self._generation = 0  # bumped on every state change; stale trigger callbacks check it
+        self._lock = asyncio.Lock()
+        self._running = False
+        self.locked = False
+        self.current: str | None = None
+        self.entered_at: datetime | None = None  # when the current state was entered
+
+    def _name(self, state_id: str | None = None) -> str:
+        if state_id and state_id in self.machine.states:
+            return f"{self.machine.name}: {self.machine.states[state_id].name}"
+        return self.machine.name
+
+    async def async_compile(self) -> None:
+        for state in self.machine.states.values():
+            self._scripts[state.id] = Script(
+                self.hass,
+                state.actions,
+                self._name(state.id),
+                DOMAIN,
+                running_description="state actions",
+                script_mode="restart",
+                logger=self._logger,
+            )
+        for t in self.machine.transitions:
+            conditions = None
+            if t.conditions:
+                conditions = await condition_helper.async_conditions_from_config(
+                    self.hass, t.conditions, self._logger, f"{self.machine.name} transition"
+                )
+            self._transitions.setdefault(t.from_state, []).append(_Transition(t, conditions))
+
+    async def async_start(
+        self, state_id: str | None, reason: str, *, entered_at: datetime | None = None, locked: bool = False
+    ) -> None:
+        """Start in a state (startup, restore, or after an edit). Locked: start there and stay.
+
+        entered_at is when the machine entered that state, if it was already in it: "after" times go on
+        counting from then.
+
+        Its actions only run if the state says so (rerun_on_start), for actions that set things up or keep
+        running (waits, loops), which a restart or edit cuts off. Check-on-enter transitions are checked:
+        if one is taken, the state it ends in runs its actions as after any transition.
+        """
+        if state_id not in self.machine.states:
+            state_id = self.machine.initial_state
+            reason = "initial"
+            entered_at = None
+        self._activity(
+            {
+                "type": "start",
+                "state": state_id,
+                "state_name": self.machine.states[state_id].name if state_id else None,
+                "reason": reason,
+            }
+        )
+        async with self._lock:
+            self._running = True
+            self.locked = locked
+            self._generation += 1
+            if state_id is None:
+                return  # no states at all
+            self.entered_at = entered_at or dt_util.utcnow()
+            settled = _Settled(state_id) if locked else self._settle(state_id)
+            change = StateChange(settled.state_id, state_id, settled.transition_id, None)
+            run = await self._async_enter(settled.state_id, change if settled.moved else None)
+        self._logger.debug("Started in %s", self._name(self.current))
+        if settled.moved:
+            self._start_actions(run, state_id, settled.variables, None)
+        elif self.machine.states[run.state_id].rerun_on_start:
+            started = {"platform": "machine_start", "id": "machine_start", "idx": None, "description": reason}
+            self._start_actions(run, None, {"trigger": started}, None)
+
+    async def async_lock(self) -> None:
+        """Stay in the current state: detach its triggers. Its actions keep running."""
+        async with self._lock:
+            if not self._running or self.locked:
+                return
+            self.locked = True
+            self._generation += 1  # a trigger already on its way is dropped
+            self._detach_triggers()
+
+    async def async_unlock(self) -> None:
+        """Carry on from the current state, taking its check-on-enter transitions if they now hold."""
+        async with self._lock:
+            if not self._running or not self.locked:
+                return
+            self.locked = False
+            self._generation += 1
+            previous = self.current
+            if previous is None:
+                return
+            settled = self._settle(previous)
+            if not settled.moved:
+                # Still in the same state, whose actions are still running: only watch its transitions again.
+                await self._async_attach(previous)
+                return
+            await self._async_leave()
+            run = await self._async_enter(
+                settled.state_id, StateChange(settled.state_id, previous, settled.transition_id, None)
+            )
+        self._start_actions(run, previous, settled.variables, None)
+
+    async def async_stop(self) -> None:
+        async with self._lock:
+            self._running = False
+            self._generation += 1
+            self._detach_triggers()
+            for script in self._scripts.values():
+                await script.async_stop()
+        for transitions in self._transitions.values():
+            for t in transitions:
+                if t.conditions is not None:
+                    t.conditions.async_unload()
+        self._transitions.clear()
+
+    async def async_go_to(
+        self,
+        state_id: str,
+        *,
+        context: Context | None = None,
+        variables: dict[str, Any] | None = None,
+        transition_id: str | None = None,
+        generation: int | None = None,
+    ) -> None:
+        """Leave the current state and enter state_id (or wherever its check-on-enter transitions lead),
+        running the actions of the state it ends in.
+
+        The move runs in its own task, so cancelling the caller doesn't interrupt it halfway. The caller
+        may be the current state's own actions (a `select.select_option` on this machine, e.g. after a
+        delay): leaving the state stops those actions, which cancels the service call that is waiting
+        here, and that must not stop the move with the triggers detached and the state not yet changed.
+        """
+        task = self.hass.async_create_task(
+            self._async_go_to(
+                state_id,
+                context=context,
+                variables=variables,
+                transition_id=transition_id,
+                generation=generation,
+            ),
+            f"{DOMAIN} {self._name()} go to {state_id}",
+            eager_start=True,
+        )
+        await asyncio.shield(task)
+
+    async def _async_go_to(
+        self,
+        state_id: str,
+        *,
+        context: Context | None,
+        variables: dict[str, Any] | None,
+        transition_id: str | None,
+        generation: int | None,
+    ) -> None:
+        async with self._lock:
+            if not self._running or self.locked:
+                return
+            if generation is not None and generation != self._generation:
+                return  # another transition won the race
+            self._generation += 1
+            previous = self.current
+            await self._async_leave()
+            self._log_transition(
+                "transition",
+                transition_id,
+                previous,
+                state_id,
+                (variables or {}).get("trigger"),
+                manual=transition_id is None,
+                user_id=context.user_id if context else None,
+            )
+            settled = self._settle(state_id, context)
+            if settled.moved:
+                transition_id, variables = settled.transition_id, settled.variables
+            self._logger.debug("%s → %s", self._name(previous), self.machine.states[settled.state_id].name)
+            run = await self._async_enter(
+                settled.state_id, StateChange(settled.state_id, previous, transition_id, context)
+            )
+        self._start_actions(run, previous, variables, context)
+
+    async def _async_leave(self) -> None:
+        """Leave the current state: detach its triggers and stop its actions (a stop, not a failure)."""
+        self._detach_triggers()
+        if self._run is not None:
+            self._run.stopped = True
+            self._run = None
+        if self.current is not None:
+            await self._scripts[self.current].async_stop()
+
+    async def _async_enter(self, state_id: str, change: StateChange | None) -> _ActionRun:
+        """Make state_id current, tell the entity (if it's a change to show), and watch its transitions
+        (unless locked). Returns its new action run, for the caller to start once the lock is released."""
+        self.current = state_id
+        if change is not None:
+            self.entered_at = dt_util.utcnow()
+            self._on_change(change)
+        if not self.locked:
+            await self._async_attach(state_id)
+        self._run = _ActionRun(state_id)
+        return self._run
+
+    def _start_actions(
+        self,
+        run: _ActionRun,
+        previous: str | None,
+        variables: dict[str, Any] | None,
+        context: Context | None,
+    ) -> None:
+        state_id = run.state_id
+        if not self.machine.states[state_id].actions:
+            return
+        run_vars = {
+            **(variables or {}),
+            "machine": {
+                "id": self.machine.id,
+                "name": self.machine.name,
+                "from_state": self.machine.states[previous].name if previous else None,
+                "to_state": self.machine.states[state_id].name,
+            },
+        }
+        self.hass.async_create_task(
+            # Runs on start-up have no trigger to take a context from; HA wants one for every script run.
+            self._async_run_actions(run, run_vars, context or Context()),
+            f"{DOMAIN} {self._name(state_id)} actions",
+            eager_start=True,
+        )
+
+    def _settle(self, state_id: str, context: Context | None = None) -> _Settled:
+        """Follow check-on-enter transitions from state_id as far as they lead.
+
+        Each step is logged. The machine passes through the states in between without running their
+        actions. A step back into a state already passed through would loop forever (the conditions see
+        the same world each time), so the chain stops before it and the loop is reported.
+        """
+        path = [state_id]
+        settled = _Settled(state_id)
+        while (t := self._first_on_enter(settled.state_id)) is not None:
+            to = t.config.to_state
+            if to in path or len(path) > MAX_CHAIN:
+                self._report_loop([*path, to])
+                break
+            self._log_transition(
+                "transition",
+                t.config.id,
+                settled.state_id,
+                to,
+                None,
+                manual=False,
+                on_enter=True,
+                user_id=context.user_id if context else None,
+            )
+            settled = _Settled(to, t.config.id, {"trigger": self._on_enter_trigger(settled.state_id)})
+            path.append(to)
+        return settled
+
+    def _on_enter_trigger(self, state_id: str) -> dict[str, Any]:
+        """The `trigger` variable for check-on-enter conditions and the actions after them."""
+        return {
+            "platform": "check_on_enter",
+            "id": "check_on_enter",
+            "idx": None,
+            "description": f"entering {self.machine.states[state_id].name}",
+        }
+
+    def _any_state(self, state_id: str) -> list[_Transition]:
+        """The any-state transitions that apply in state_id: all but those to it."""
+        return [t for t in self._transitions.get(ANY_STATE, []) if t.config.to_state != state_id]
+
+    def _first_on_enter(self, state_id: str) -> _Transition | None:
+        candidates = [
+            *(t for t in self._transitions.get(state_id, []) if t.config.check_on_enter),
+            *(
+                t
+                for t in self._any_state(state_id)
+                if t.config.check_on_enter
+            ),
+        ]
+        variables = {"trigger": self._on_enter_trigger(state_id)}
+        for t in candidates:
+            if t.conditions is None or t.conditions(variables):
+                return t
+        return None
+
+    def _report_loop(self, path: list[str]) -> None:
+        names = [self.machine.states[s].name for s in path]
+        stopped = names[-2]
+        self._logger.warning(
+            "State machine '%s': check-on-enter transitions loop (%s); stopped in %s",
+            self.machine.name,
+            " → ".join(names),
+            stopped,
+        )
+        self._activity(
+            {
+                "type": "loop",
+                "path": path,
+                "path_names": names,
+                "state": path[-2],
+                "state_name": stopped,
+            }
+        )
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            loop_issue_id(self.machine.id),
+            is_fixable=False,
+            is_persistent=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="check_on_enter_loop",
+            translation_placeholders={
+                "machine": self.machine.name,
+                "loop": " → ".join(names),
+                "state": stopped,
+                "url": f"/{PANEL_URL_PATH}/edit/{self.machine.id}",
+            },
+        )
+
+    async def _async_run_actions(self, run: _ActionRun, run_vars: dict[str, Any], context: Context) -> None:
+        status, error = "finished", None
+        started = time.monotonic()
+        state = self.machine.states[run.state_id]
+        trigger = (run_vars.get("trigger") or {}).get("description")
+        # Traced as an automation's actions are: this task has its own copy of the trace contextvars,
+        # which the script engine records each step in.
+        trace = StateTrace(
+            self.machine.id,
+            state.id,
+            state.name,
+            trigger,
+            {"state": state.name, "actions": state.raw_actions},
+            context,
+        )
+        self._traces.add(self.machine.id, trace)
+        trace.set_trace(trace_get())
+        trace_append_element(TraceElement(run_vars, "trigger"))
+        script_stack_cv.set([])
+        try:
+            with trace_path("action"):
+                await self._scripts[run.state_id].async_run(run_vars, context)
+        except asyncio.CancelledError:
+            if not run.stopped:
+                raise
+        except Exception as err:  # noqa: BLE001 - the script has logged it; record it too
+            status, error = "error", str(err) or type(err).__name__
+            trace.set_error(err)
+        finally:
+            trace.finished()
+        if run.stopped and status != "error":
+            status = "stopped"
+        if status == "error":
+            self._report_failure(state, error, trace)
+        elif status == "finished" and self._failed_state == state.id:
+            self._failed_state = None
+            ir.async_delete_issue(self.hass, DOMAIN, actions_issue_id(self.machine.id))
+        duration = round(time.monotonic() - started, 1)
+        if status == "finished" and duration < 1:
+            return  # instant actions finishing is the normal case; logging it is just noise
+        self._activity(
+            {
+                "type": "actions",
+                "state": run.state_id,
+                "state_name": state.name,
+                "status": status,
+                "error": error,
+                "duration": duration,
+                "run_id": trace.run_id,
+            }
+        )
+
+    def _report_failure(self, state: ValidatedState, error: str | None, trace: StateTrace) -> None:
+        """Raise (or update) the machine's Repairs issue for failed actions."""
+        self._failed_state = state.id
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            actions_issue_id(self.machine.id),
+            is_fixable=False,
+            is_persistent=False,
+            severity=ir.IssueSeverity.ERROR,
+            translation_key="actions_failed",
+            translation_placeholders={
+                "machine": self.machine.name,
+                "state": state.name,
+                "step": _failed_step(state.raw_actions, trace),
+                "error": error or "unknown error",
+                "url": f"/{PANEL_URL_PATH}/edit/{self.machine.id}",
+            },
+        )
+
+    def _log_transition(
+        self,
+        kind: str,
+        transition_id: str | None,
+        from_id: str | None,
+        to_id: str,
+        trigger: dict[str, Any] | None,
+        **extra: Any,
+    ) -> None:
+        """A "transition" (taken) or "blocked" (conditions not met) activity entry."""
+        states = self.machine.states
+        self._activity(
+            {
+                "type": kind,
+                "transition_id": transition_id,
+                "from": from_id,
+                "from_name": states[from_id].name if from_id in states else None,
+                "to": to_id,
+                "to_name": states[to_id].name,
+                "trigger": (trigger or {}).get("description"),
+                "trigger_idx": (trigger or {}).get("idx"),
+                **extra,
+            }
+        )
+
+    def _detach_triggers(self) -> None:
+        if self._detach is not None:
+            self._detach()
+            self._detach = None
+
+    async def _async_attach(self, state_id: str) -> None:
+        """Watch the transitions out of state_id. Called with the lock held, so the generation is fixed:
+        a trigger that fires after the next state change sees a newer one, and is dropped."""
+        generation = self._generation
+        removers: list[CALLBACK_TYPE] = []
+        transitions = self._transitions.get(state_id, []) + self._any_state(state_id)
+        for t in transitions:
+            if not t.config.triggers:
+                continue
+            remove = await trigger_helper.async_initialize_triggers(
+                self.hass,
+                t.config.triggers,
+                self._make_action(t, generation),
+                DOMAIN,
+                self._name(state_id),
+                self._log,
+            )
+            if remove is not None:
+                removers.append(remove)
+            removers.extend(self._held_triggers(t, generation))
+        removers.extend(self._after_timers(state_id, transitions, generation))
+
+        def detach() -> None:
+            for remove in removers:
+                remove()
+
+        self._detach = detach
+
+    def _after_timers(
+        self, state_id: str, transitions: list[_Transition], generation: int
+    ) -> list[CALLBACK_TYPE]:
+        """Fire the transitions with "after" once the machine has been in state_id that long.
+
+        At once if it already has: the time went by while it was locked, turned off or HA was down. The
+        shortest go first, so if several are overdue the one that would have been taken is.
+        """
+        removers: list[CALLBACK_TYPE] = []
+        timed = [(t.config.after, t) for t in transitions if t.config.after is not None]
+        for after, t in sorted(timed, key=lambda x: x[0]):
+            trigger = {
+                "platform": "after",
+                "id": "after",
+                "idx": None,
+                "for": after,
+                "description": f"being in {self.machine.states[state_id].name} for {_duration_text(after)}",
+            }
+            left = (self.entered_at + after - dt_util.utcnow()).total_seconds()
+            fire = self._fire_after(self._make_action(t, generation), trigger)
+            removers.append(async_call_later(self.hass, max(left, 0), fire))
+        return removers
+
+    def _fire_after(self, action, trigger: dict[str, Any]):
+        @callback
+        def fire(_now: datetime) -> None:
+            self.hass.async_create_task(action({"trigger": trigger}, Context()))
+
+        return fire
+
+    def _held_triggers(self, t: _Transition, generation: int) -> list[CALLBACK_TYPE]:
+        """Fire "changed to X, for N" state triggers whose entity was already X on entering the state.
+
+        HA's state trigger only starts counting at a change it sees, so an entity that changed to X before
+        the state was entered would never fire it. In a state machine "for N" means "has been X for N":
+        so for each such entity, wait out what's left of N since it last changed, and if it still hasn't
+        changed by then, fire as the trigger would have. A change in the meantime is the trigger's own
+        business. Triggers with a "from" are left alone: what the entity changed from isn't known.
+        """
+        removers: list[CALLBACK_TYPE] = []
+        action = self._make_action(t, generation)
+        for idx, trig in enumerate(t.config.triggers):
+            if trig.get("trigger", trig.get("platform")) != "state" or not trig.get("enabled", True):
+                continue
+            if trig.get("for") is None or trig.get("attribute") is not None:
+                continue
+            if trig.get("from") is not None or trig.get("not_from") is not None:
+                continue
+            if trig.get("to") is not None:
+                matches = process_state_match(trig["to"])
+            elif trig.get("not_to") is not None:
+                matches = process_state_match(trig["not_to"], invert=True)
+            else:
+                continue  # any change: nothing to have been in
+            try:
+                period = cv.positive_time_period(template.render_complex(trig["for"], {}))
+            except Exception:  # noqa: BLE001 - a template HA would also fail to render
+                continue
+            for entity_id in cv.ensure_list(trig["entity_id"]):
+                state = self.hass.states.get(entity_id)
+                if state is None or not matches(state.state):
+                    continue
+                left = (state.last_changed + period - dt_util.utcnow()).total_seconds()
+                fire = self._fire_held(action, trig, idx, state, period)
+                removers.append(async_call_later(self.hass, max(left, 0), fire))
+        return removers
+
+    def _fire_held(self, action, trig: dict[str, Any], idx: int, since: State, period: timedelta):
+        @callback
+        def fire(_now: datetime) -> None:
+            current = self.hass.states.get(since.entity_id)
+            if current is None or current.last_changed != since.last_changed:
+                return  # it changed: HA's trigger counts from there
+            trigger = {
+                "id": trig.get("id", str(idx)),
+                "idx": str(idx),
+                "alias": trig.get("alias"),
+                "platform": "state",
+                "entity_id": since.entity_id,
+                "from_state": None,
+                "to_state": current,
+                "for": period,
+                "attribute": None,
+                "description": f"state of {since.entity_id}",
+            }
+            self.hass.async_create_task(action({"trigger": trigger}, Context()))
+
+        return fire
+
+    def _make_action(self, t: _Transition, generation: int):
+        async def action(run_variables: dict[str, Any], context: Context | None = None) -> None:
+            if generation != self._generation:
+                return
+            if t.conditions is not None and not t.conditions(run_variables):
+                self._logger.debug("Transition %s: conditions not met", t.config.id)
+                self._log_transition(
+                    "blocked", t.config.id, self.current, t.config.to_state, run_variables.get("trigger")
+                )
+                return
+            await self.async_go_to(
+                t.config.to_state,
+                context=context,
+                variables=run_variables,
+                transition_id=t.config.id,
+                generation=generation,
+            )
+
+        return action
+
+    def _log(self, level: int, msg: str, **kwargs: Any) -> None:
+        self._logger.log(level, "%s: %s", self.machine.name, msg, **kwargs)
+
+    def rename(self, name: str) -> None:
+        """The machine was renamed: no need to restart for that, only to use the new name."""
+        self.machine.name = name
+        for state_id, script in self._scripts.items():
+            script.name = self._name(state_id)
+
+
+def _duration_text(duration: timedelta) -> str:
+    """For people: "1 h 30 min"."""
+    minutes, seconds = divmod(duration.total_seconds(), 60)
+    hours, minutes = divmod(int(minutes), 60)
+    days, hours = divmod(hours, 24)
+    parts = [(days, "d"), (hours, "h"), (minutes, "min"), (seconds, "s")]
+    return " ".join(f"{n:g} {unit}" for n, unit in parts if n)
+
+
+def _failed_step(actions: list[dict[str, Any]], trace: StateTrace) -> str:
+    """Which step of a failed run failed, for people: 'step 2 ("Announce arrival")'."""
+    failed = [
+        path
+        for path, elements in trace.as_extended_dict()["trace"].items()
+        if path.startswith("action/") and any("error" in e for e in elements)
+    ]
+    if not failed:
+        return "an unknown step"
+    path = failed[-1]  # the innermost: a step inside a choose or if fails its parents too
+    segs = path.split("/")[1:]
+    node: Any = actions
+    for seg in segs:
+        if isinstance(node, list) and not seg.isdigit():
+            continue  # a name for the list's items, as "condition" in if/condition/0
+        try:
+            node = node[int(seg)] if seg.isdigit() else node[seg]
+        except (KeyError, IndexError, TypeError):
+            node = None
+            break
+    where = f"step {int(segs[0]) + 1}"
+    if isinstance(node, dict):
+        label = node.get("alias") or node.get("action") or node.get("service") or next(iter(node), None)
+        if label:
+            return f'{where} ("{label}")'
+    return where

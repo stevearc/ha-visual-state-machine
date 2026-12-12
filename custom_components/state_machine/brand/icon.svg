@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- Source of icon.png (256 px) and icon@2x.png (512 px), rendered with rsvg-convert. -->
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="4" refY="5" markerWidth="3.2" markerHeight="3.2" orient="auto">
+      <path d="M0 0 10 5 0 10z" fill="#0098c7"/>
+    </marker>
+  </defs>
+  <g fill="none" stroke="#0098c7" stroke-width="12" marker-end="url(#arrow)">
+    <path d="M174 46 C196 56 204 88 203 148"/>
+    <path d="M157 206 H119"/>
+    <path d="M53 173 C50 120 46 72 66 52"/>
+  </g>
+  <g stroke-width="10">
+    <rect x="82" y="13" width="92" height="66" rx="20" fill="#ffc107" stroke="#e0a200"/>
+    <rect x="157" y="173" width="92" height="66" rx="20" fill="#e1f5fc" stroke="#0098c7"/>
+    <rect x="7" y="173" width="92" height="66" rx="20" fill="#e1f5fc" stroke="#0098c7"/>
+  </g>
+</svg>

@@ -1,0 +1,13 @@
+{
+  "domain": "state_machine",
+  "name": "Visual State Machine",
+  "codeowners": ["@stevearc"],
+  "config_flow": true,
+  "dependencies": ["frontend", "http", "panel_custom", "websocket_api"],
+  "documentation": "https://github.com/stevearc/ha-visual-state-machine",
+  "iot_class": "calculated",
+  "issue_tracker": "https://github.com/stevearc/ha-visual-state-machine/issues",
+  "integration_type": "service",
+  "single_config_entry": true,
+  "version": "0.1.0"
+}

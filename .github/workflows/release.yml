@@ -1,0 +1,60 @@
+name: Release
+
+# release-please keeps a release PR open with the next version and its changelog, worked out from the
+# Conventional Commits merged since the last release (see CONTRIBUTING.md). Merging it tags the release; the
+# integration, with the built panel, is then attached to it as state_machine.zip.
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - uses: googleapis/release-please-action@v4
+        id: release
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  upload:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build the panel
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      # The panel bundle (www/) isn't in git, so the release's source archives lack it: this zip is the one
+      # to install, extracted into HA's config/custom_components/state_machine.
+      - name: Attach the integration
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd custom_components/state_machine
+          # The files are at the top of the zip, as the Marketplace expects (hacs.json).
+          python3 -m zipfile -c "$RUNNER_TEMP/state_machine.zip" *
+          gh release upload "${{ needs.release-please.outputs.tag_name }}" "$RUNNER_TEMP/state_machine.zip" \
+            --repo "$GITHUB_REPOSITORY" --clobber

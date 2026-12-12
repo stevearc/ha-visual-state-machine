@@ -1,0 +1,6 @@
+node_modules/
+__pycache__/
+custom_components/state_machine/www/
+dev/config/*
+!dev/config/configuration.yaml
+dev/.auth.json

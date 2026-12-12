@@ -1,0 +1,44 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Visual State Machine",
+        "description": "Adds a State Machines panel to the sidebar."
+      }
+    }
+  },
+  "issues": {
+    "check_on_enter_loop": {
+      "title": "State machine \"{machine}\" is looping",
+      "description": "Its check-on-enter transitions went round in a loop: {loop}. Each one's conditions held, so the machine would never have stopped. It stopped in {state} instead.\n\n[Open the state machine]({url}) and change the transitions' conditions, or turn off \"check on enter\" for one of them, so they can't all hold at once. This goes away when you save a change to its states or transitions, and comes back if it happens again."
+    },
+    "actions_failed": {
+      "title": "State machine \"{machine}\": actions failed in {state}",
+      "description": "The actions of its {state} state failed at {step}: {error}\n\nThe steps after it didn't run. [Open the state machine]({url}) and select {state}: its Recent runs show each run step by step, as does the actions entry in its activity log.\n\nThis goes away when {state}'s actions next run without an error, or when you save a change to the machine's states or transitions."
+    }
+  },
+  "services": {
+    "turn_on": {
+      "name": "Turn on",
+      "description": "Starts a state machine that was turned off, in the state it was in."
+    },
+    "turn_off": {
+      "name": "Turn off",
+      "description": "Stops a state machine without deleting it: its transitions don't fire and its current state's actions stop. It keeps its current state."
+    },
+    "lock": {
+      "name": "Lock",
+      "description": "Keeps a state machine in its current state: its transitions don't fire and it can't be moved to another state, but the state's actions keep running.",
+      "fields": {
+        "duration": {
+          "name": "Duration",
+          "description": "Unlock again after this long. Leave empty to stay locked until unlocked."
+        }
+      }
+    },
+    "unlock": {
+      "name": "Unlock",
+      "description": "Lets a locked state machine move again. Its check-on-enter transitions are checked straight away."
+    }
+  }
+}

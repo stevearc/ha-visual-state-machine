@@ -1,0 +1,81 @@
+name: Tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    # Always GitHub's own runners: anyone can open a PR against a public repo, and its code runs here.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: scripts/native_ha.sh
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Typecheck
+        working-directory: frontend
+        run: npx tsc --noEmit
+
+      - name: Build the panel
+        working-directory: frontend
+        run: npm run build
+
+      - name: Install the browser
+        working-directory: frontend
+        run: npx playwright install --with-deps chromium
+
+      - name: Start Home Assistant
+        env:
+          HA_PORT: "8123"
+        run: |
+          scripts/native_ha.sh start "$RUNNER_TEMP/ha"
+          # The tests call scripts/hadev.py, which needs the venv's aiohttp.
+          echo "$RUNNER_TEMP/ha/venv/bin" >> "$GITHUB_PATH"
+          echo "HA_URL=http://localhost:8123" >> "$GITHUB_ENV"
+          echo "HA_AUTH_FILE=$RUNNER_TEMP/ha/auth.json" >> "$GITHUB_ENV"
+
+      - name: Backend smoke test
+        run: python scripts/smoke_test.py
+
+      - name: Browser test
+        env:
+          OUT_DIR: ${{ runner.temp }}/ui
+        run: |
+          mkdir -p "$OUT_DIR"
+          node scripts/ui_test.mjs
+
+      - name: Upload logs and screenshots
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-output
+          path: |
+            ${{ runner.temp }}/ha/hass.log
+            ${{ runner.temp }}/ha/config/home-assistant.log
+            ${{ runner.temp }}/ui/*.png
+          if-no-files-found: ignore
+
+      - name: Stop Home Assistant
+        if: always()
+        run: scripts/native_ha.sh stop "$RUNNER_TEMP/ha"

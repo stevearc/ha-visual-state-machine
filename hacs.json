@@ -1,0 +1,7 @@
+{
+  "name": "Visual State Machine",
+  "homeassistant": "2026.12.0",
+  "zip_release": true,
+  "filename": "state_machine.zip",
+  "hide_default_branch": true
+}

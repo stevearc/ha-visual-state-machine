@@ -1,0 +1,13 @@
+# A throwaway Home Assistant for development, with this repo's integration mounted in.
+services:
+  homeassistant:
+    image: ghcr.io/home-assistant/home-assistant:stable
+    container_name: ha-sm-dev
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8123:8123"
+    environment:
+      TZ: America/New_York
+    volumes:
+      - ./config:/config
+      - ../custom_components/state_machine:/config/custom_components/state_machine:ro
