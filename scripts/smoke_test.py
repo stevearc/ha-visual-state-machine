@@ -108,6 +108,52 @@ def check(cond: bool, what: str) -> None:
     print(f"  ok: {what}")
 
 
+async def lock_refuses_actions(c: Client, target: str) -> None:
+    """While target is locked, actions can't move it: not another machine's, even if a user set off its
+    trigger, and not its own, even in a state a user chose."""
+    created = await c.call({"type": "state_machine/create", "name": "Smoke test mover"})
+    mover, entity = created["machine"], created["entity_id"]
+
+    def choose(entity_id: str, option: str) -> dict:
+        return {"action": "select.select_option", "target": {"entity_id": entity_id}, "data": {"option": option}}
+
+    try:
+        idle = mover["initial_state"]
+        mover["states"][0]["name"] = "Idle"
+        mover["states"] += [
+            {"id": "move", "name": "Move", "x": 200, "y": 0, "actions": [choose(target, "Off")]},
+            {"id": "self", "name": "Self", "x": 400, "y": 0, "actions": [choose(entity, "Idle")]},
+        ]
+        mover["transitions"] = [
+            {"id": "t_move", "from": idle, "to": "move",
+             "triggers": [{"trigger": "state", "entity_id": "input_boolean.away_mode", "to": "on"}]},
+        ]
+        await c.call({"type": "state_machine/update", "machine_id": mover["id"], "machine": mover})
+        await c.expect(entity, "Idle")
+        before = (await c.state(target))["state"]
+
+        async def refused(state: str) -> None:
+            for _ in range(30):
+                if any(e["type"] == "actions" and e["state_name"] == state and e["status"] == "error"
+                       and "locked" in e["error"] for e in await c.log(mover["id"])):
+                    return
+                await asyncio.sleep(0.1)
+            raise AssertionError(f"{state}'s actions weren't refused")
+
+        await c.service("input_boolean", "turn_on", entity_id="input_boolean.away_mode")
+        await c.expect(entity, "Move")
+        await refused("Move")
+        check((await c.state(target))["state"] == before, "another machine's actions are refused")
+
+        await c.service("state_machine", "lock", entity_id=entity)
+        await c.service("select", "select_option", entity_id=entity, option="Self")
+        await refused("Self")
+        check((await c.state(entity))["state"] == "Self", "the machine's own actions are refused")
+    finally:
+        await c.service("input_boolean", "turn_off", entity_id="input_boolean.away_mode")
+        await c.call({"type": "state_machine/delete", "machine_id": mover["id"]})
+
+
 async def main() -> None:
     async with aiohttp.ClientSession() as session, session.ws_connect(WS) as conn:
         await conn.receive_json()
@@ -463,9 +509,23 @@ async def main() -> None:
             await c.service("input_boolean", "turn_off", entity_id="input_boolean.hall_motion")
             await asyncio.sleep(0.5)
             check((await c.state(entity))["state"] == "On", "triggers don't fire")
-            err = await c.call({"type": "call_service", "domain": "select", "service": "select_option",
-                                "service_data": {"entity_id": entity, "option": "Off"}}, ok=False)
-            check("locked" in err["message"], f"choosing a state is refused: {err['message']}")
+            await c.service("select", "select_option", entity_id=entity, option="Off")
+            s = await c.expect(entity, "Off")
+            check(s["attributes"]["locked"] is True, "a user can choose a state, and it stays locked")
+            await c.expect("input_boolean.hall_light", "off")
+            check(True, "the chosen state's actions ran")
+            await c.service("input_boolean", "turn_on", entity_id="input_boolean.hall_motion")
+            await asyncio.sleep(0.5)
+            check((await c.state(entity))["state"] == "Off", "the chosen state's triggers don't fire")
+            await c.service("select", "select_option", entity_id=entity, option="Slow")
+            await asyncio.sleep(0.3)
+            check((await c.state(entity))["state"] == "Slow", "check-on-enter transitions aren't followed")
+            await c.service("input_boolean", "turn_off", entity_id="input_boolean.hall_motion")
+            await c.service("select", "select_option", entity_id=entity, option="On")
+            await c.expect(entity, "On")
+            await c.expect("counter.actions_run", str(count + 1))
+            count += 1
+            await lock_refuses_actions(c, entity)
             await c.service("state_machine", "unlock", entity_id=entity)
             check((await c.state(entity))["state"] == "On", "unlocked: stays (t_off isn't checked on entering)")
             check(int((await c.state("counter.actions_run"))["state"]) == count, "unlocking doesn't rerun actions")

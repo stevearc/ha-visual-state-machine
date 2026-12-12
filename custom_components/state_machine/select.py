@@ -6,6 +6,9 @@ restarts (without running the actions again).
 The entity also holds whether the machine is turned off (not running at all) or locked (staying in its
 state, optionally until a set time), restored across restarts like the state, and offers the
 state_machine.turn_on / turn_off / lock / unlock services for them.
+
+A locked machine can still be moved by a user choosing an option, and stays locked in the new state. A
+choice made by an automation or a state machine's actions (a service call without a user) is refused.
 """
 
 from __future__ import annotations
@@ -309,8 +312,9 @@ class StateMachineEntity(RestoreEntity, SelectEntity):
         state_id = self._state_named(option)
         if not self._enabled:
             raise ServiceValidationError(f"'{self.name}' is turned off: turn it on first")
-        if self._locked:
-            raise ServiceValidationError(f"'{self.name}' is locked: unlock it first")
         if state_id is None or self._runner is None:
             raise ServiceValidationError(f"Can't move '{self.name}' to '{option}'")
-        await self._runner.async_go_to(state_id, context=self._context)
+        by_user = self._user_id() is not None
+        if self._locked and not by_user:
+            raise ServiceValidationError(f"'{self.name}' is locked: only a user can move it")
+        await self._runner.async_go_to(state_id, context=self._context, override_lock=by_user)

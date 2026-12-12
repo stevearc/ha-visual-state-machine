@@ -15,7 +15,9 @@ A transition with "after" fires once the machine has been in the state that long
 state was entered (entered_at, which the entity keeps over restarts): see _after_timers.
 
 A locked machine stays in its state: no triggers are attached and nothing moves it (its actions keep
-running). Unlocking checks the check-on-enter transitions, to catch up with what changed meanwhile.
+running), except a user choosing a state (async_go_to with override_lock). It then stays locked in exactly
+that state: its actions run, but its check-on-enter transitions aren't followed. Unlocking checks the
+check-on-enter transitions, to catch up with what changed meanwhile.
 """
 
 from __future__ import annotations
@@ -246,9 +248,12 @@ class MachineRunner:
         variables: dict[str, Any] | None = None,
         transition_id: str | None = None,
         generation: int | None = None,
+        override_lock: bool = False,
     ) -> None:
         """Leave the current state and enter state_id (or wherever its check-on-enter transitions lead),
         running the actions of the state it ends in.
+
+        A locked machine only moves with override_lock, and then to state_id itself, staying locked.
 
         The move runs in its own task, so cancelling the caller doesn't interrupt it halfway. The caller
         may be the current state's own actions (a `select.select_option` on this machine, e.g. after a
@@ -262,6 +267,7 @@ class MachineRunner:
                 variables=variables,
                 transition_id=transition_id,
                 generation=generation,
+                override_lock=override_lock,
             ),
             f"{DOMAIN} {self._name()} go to {state_id}",
             eager_start=True,
@@ -276,9 +282,10 @@ class MachineRunner:
         variables: dict[str, Any] | None,
         transition_id: str | None,
         generation: int | None,
+        override_lock: bool,
     ) -> None:
         async with self._lock:
-            if not self._running or self.locked:
+            if not self._running or (self.locked and not override_lock):
                 return
             if generation is not None and generation != self._generation:
                 return  # another transition won the race
@@ -294,7 +301,7 @@ class MachineRunner:
                 manual=transition_id is None,
                 user_id=context.user_id if context else None,
             )
-            settled = self._settle(state_id, context)
+            settled = _Settled(state_id) if self.locked else self._settle(state_id, context)
             if settled.moved:
                 transition_id, variables = settled.transition_id, settled.variables
             self._logger.debug("%s → %s", self._name(previous), self.machine.states[settled.state_id].name)
@@ -343,9 +350,11 @@ class MachineRunner:
                 "to_state": self.machine.states[state_id].name,
             },
         }
+        # Like HA's automations, run in a new context that refers to the one that led here but has no user:
+        # what the actions do isn't the user's own doing, so it can't move a locked machine (see select.py).
+        actions_context = Context(parent_id=context.id if context else None)
         self.hass.async_create_task(
-            # Runs on start-up have no trigger to take a context from; HA wants one for every script run.
-            self._async_run_actions(run, run_vars, context or Context()),
+            self._async_run_actions(run, run_vars, actions_context),
             f"{DOMAIN} {self._name(state_id)} actions",
             eager_start=True,
         )

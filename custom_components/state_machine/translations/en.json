@@ -28,7 +28,7 @@
     },
     "lock": {
       "name": "Lock",
-      "description": "Keeps a state machine in its current state: its transitions don't fire and it can't be moved to another state, but the state's actions keep running.",
+      "description": "Keeps a state machine in its current state: its transitions don't fire and automations can't move it, but the state's actions keep running. You can still set its state by hand; it then stays locked in the new state.",
       "fields": {
         "duration": {
           "name": "Duration",

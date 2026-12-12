@@ -191,7 +191,8 @@ export class SmStatusControl extends LitElement {
       >
         <div class="about">
           Lock in <b>${state ?? "its current state"}</b>: its transitions don't
-          fire, but its actions keep running.
+          fire, but its actions keep running. You can still set its state
+          yourself.
         </div>
         <label class="choice">
           <input

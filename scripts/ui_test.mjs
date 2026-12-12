@@ -371,8 +371,18 @@ try {
   check(!(await statusPanel.isVisible()), "the popup closed");
   await rightClick("Active");
   await menuItem("Set current state").click();
-  await page.locator("ha-alert.banner", { hasText: "locked" }).waitFor({ timeout: 3000 });
-  check(true, "setting the state while locked is refused, saying why");
+  const stateIs = async (name) => {
+    for (let i = 0; i < 30; i++) {
+      if (ws({ type: "get_states" }).find((s) => s.entity_id === entity_id).state === name) return true;
+      await page.waitForTimeout(100);
+    }
+    return false;
+  };
+  check(await stateIs("Active"), "the state can be set while locked");
+  check(attrs().locked === true, "and it stays locked");
+  await rightClick("Idle");
+  await menuItem("Set current state").click();
+  check(await stateIs("Idle"), "and set back");
   await status.click();
   await statusPanel.locator("button", { hasText: "Unlock now" }).click();
   await page.locator("sm-status-control .status", { hasText: "Running" }).waitFor({ timeout: 3000 });
