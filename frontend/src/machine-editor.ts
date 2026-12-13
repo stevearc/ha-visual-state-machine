@@ -1057,7 +1057,8 @@ export class SmMachineEditor extends LitElement {
         flex-direction: column;
         /* The panel container doesn't pass a height down; the panel fills the viewport. */
         height: 100vh;
-        height: 100dvh;
+        /* Less the padding HA gives the panel around a phone's notch and home bar. */
+        height: calc(100dvh - var(--safe-area-inset-top, 0px) - var(--safe-area-inset-bottom, 0px));
       }
       .title-input {
         font: inherit;
