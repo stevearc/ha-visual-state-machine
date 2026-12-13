@@ -67,6 +67,9 @@ function navigationTarget(ev: MouseEvent): URL | undefined {
   return url;
 }
 
+/** Below this width (px) the toolbar's labels don't fit, with room for the machine's name. */
+const COMPACT_WIDTH = 860;
+
 /** What the side panel shows: the first of these that's set, or, with none, it's closed. */
 interface View {
   traceRun?: string;
@@ -118,6 +121,10 @@ export class SmMachineEditor extends LitElement {
   /** Bumped on each new activity entry: there may be new runs to list. */
   @state() private activityTick = 0;
 
+  /** The toolbar is short of room (also on a wider screen, next to HA's sidebar): icons and a menu instead. */
+  @state() private compact = false;
+  private width = new ResizeObserver(() => (this.compact = this.clientWidth < COMPACT_WIDTH));
+
   @query("sm-graph") private graph?: SmGraph;
 
   /** canonical(machine), for as long as the machine is that object (edits make new ones: see patch). */
@@ -136,6 +143,7 @@ export class SmMachineEditor extends LitElement {
 
   connectedCallback(): void {
     super.connectedCallback();
+    this.width.observe(this);
     window.addEventListener("keydown", this.onKeyDown);
     window.addEventListener("beforeunload", this.onBeforeUnload);
     // A hidden tab can be dropped without any further event.
@@ -151,6 +159,7 @@ export class SmMachineEditor extends LitElement {
 
   disconnectedCallback(): void {
     super.disconnectedCallback();
+    this.width.disconnect();
     window.removeEventListener("keydown", this.onKeyDown);
     window.removeEventListener("beforeunload", this.onBeforeUnload);
     window.removeEventListener("pagehide", this.keepDraft);
@@ -571,8 +580,8 @@ export class SmMachineEditor extends LitElement {
 
   private renderToolbar() {
     return html`
-      <div class="toolbar">
-        <button class="icon-btn" title="Back" @click=${this.back}>
+      <div class="toolbar ${this.compact ? "compact" : ""}">
+        <button class="icon-btn back" title="Back" @click=${this.back}>
           <ha-icon icon="mdi:arrow-left"></ha-icon>
         </button>
         ${this.machine
@@ -583,40 +592,53 @@ export class SmMachineEditor extends LitElement {
               @input=${(ev: Event) => this.patch({ name: (ev.target as HTMLInputElement).value })}
             />`
           : html`<div class="title">State machine</div>`}
-        ${this.entityId && !this.narrow
+        ${this.entityId && !this.compact
           ? html`<span class="entity-id" title="The entity holding the current state"
               >${this.entityId}</span
             >`
           : nothing}
-        ${this.renderArea()}
+        ${this.compact ? nothing : this.renderArea()}
         <div class="spacer"></div>
         ${this.entityId
-          ? html`<sm-status-control .hass=${this.hass} .entityId=${this.entityId} .narrow=${this.narrow}></sm-status-control>`
+          ? html`<sm-status-control .hass=${this.hass} .entityId=${this.entityId} .narrow=${this.compact}></sm-status-control>`
           : nothing}
         ${this.machine
           ? html`
-              <button
-                class="btn toolbar-btn ${this.showActivity ? "active" : ""}"
-                title="Show what this state machine has been doing"
-                @click=${this.toggleActivity}
-              >
-                <ha-icon icon="mdi:history"></ha-icon>${this.narrow ? nothing : " Activity"}
-              </button>
-              ${this.renderMoreMenu()}
-              <button
-                class="btn primary"
-                ?disabled=${!this.dirty || this.saving}
-                @click=${this.save}
-              >
-                ${this.saving ? "Saving…" : this.dirty ? "Save" : "Saved"}
-              </button>
+              ${this.compact
+                ? nothing
+                : html`<button
+                    class="btn toolbar-btn ${this.showActivity ? "active" : ""}"
+                    title="Show what this state machine has been doing"
+                    @click=${this.toggleActivity}
+                  >
+                    <ha-icon icon="mdi:history"></ha-icon> Activity
+                  </button>`}
+              ${this.renderMoreMenu()} ${this.renderSave()}
             `
           : nothing}
       </div>
     `;
   }
 
-  /** Duplicate, export (of the saved machine: save first) and delete. */
+  private renderSave() {
+    const label = this.saving ? "Saving…" : this.dirty ? "Save" : "Saved";
+    return html`<button
+      class="btn primary save ${this.compact ? "icon" : ""}"
+      title=${this.compact ? label : nothing}
+      aria-label=${label}
+      ?disabled=${!this.dirty || this.saving}
+      @click=${this.save}
+    >
+      ${this.compact
+        ? html`<ha-icon icon=${this.dirty ? "mdi:content-save" : "mdi:check"}></ha-icon>`
+        : label}
+    </button>`;
+  }
+
+  /**
+   * Duplicate, export (of the saved machine: save first) and delete. In the compact toolbar, also what doesn't
+   * fit in the toolbar.
+   */
   private renderMoreMenu() {
     const unsaved = this.dirty ? "Save first: this uses the saved state machine" : "";
     return html`
@@ -624,6 +646,16 @@ export class SmMachineEditor extends LitElement {
         <button slot="trigger" class="icon-btn" title="More">
           <ha-icon icon="mdi:dots-vertical"></ha-icon>
         </button>
+        ${this.compact
+          ? html`
+              ${this.entityId ? html`<div class="menu-title">${this.entityId}</div>` : nothing}
+              <button class="menu-item" role="menuitem" @click=${() => this.show({ ...CLOSED, showActivity: true })}>
+                <ha-icon icon="mdi:history"></ha-icon> Activity
+              </button>
+              <div class="menu-area">${this.renderArea()}</div>
+              <div class="menu-sep"></div>
+            `
+          : nothing}
         <button class="menu-item" role="menuitem" ?disabled=${this.dirty} title=${unsaved} @click=${this.duplicate}>
           <ha-icon icon="mdi:content-copy"></ha-icon> Duplicate
         </button>
@@ -1037,6 +1069,18 @@ export class SmMachineEditor extends LitElement {
         padding: 4px 8px;
         min-width: 0;
         width: 30ch;
+        text-overflow: ellipsis;
+      }
+      .compact .title-input {
+        flex: 1;
+        font-size: 18px;
+        padding: 4px;
+      }
+      .compact .spacer {
+        display: none;
+      }
+      .toolbar > :not(.title-input, .entity-id) {
+        flex-shrink: 0;
       }
       .title-input:hover,
       .title-input:focus {
@@ -1069,6 +1113,19 @@ export class SmMachineEditor extends LitElement {
       .area select:focus {
         border-color: var(--divider-color);
       }
+      .menu-area .area {
+        margin: 0;
+        padding: 0 14px;
+        min-height: 44px;
+        gap: 10px;
+        color: inherit;
+      }
+      .menu-area select {
+        flex: 1;
+        min-width: 0;
+        max-width: none;
+        font-size: 16px;
+      }
       .area option {
         color: var(--primary-text-color);
         background: var(--card-background-color);
@@ -1078,6 +1135,11 @@ export class SmMachineEditor extends LitElement {
         opacity: 0.8;
         margin-left: 8px;
         font-family: var(--code-font-family, monospace);
+        min-width: 0;
+        flex-shrink: 100; /* before the name does */
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
       }
       .banner {
         display: block;

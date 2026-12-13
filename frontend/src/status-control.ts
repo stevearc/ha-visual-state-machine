@@ -104,9 +104,10 @@ export class SmStatusControl extends LitElement {
           slot="trigger"
           class="status ${kind}"
           title="Running, turned off or locked: click to change"
+          aria-label=${label}
         >
           <ha-icon icon=${icon}></ha-icon
-          >${this.narrow && kind === "running" ? nothing : html`<span>${label}</span>`}
+          >${this.narrow ? nothing : html`<span>${label}</span>`}
         </button>
         ${this.open ? this.renderPanel(status, state) : nothing}
       </sm-popup>
