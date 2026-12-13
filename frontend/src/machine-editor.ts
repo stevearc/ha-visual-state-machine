@@ -29,7 +29,7 @@ import "./info";
 import "./popup";
 import "./status-control";
 import "./trace-view";
-import type { SmGraph, Selection } from "./graph-view";
+import { type SmGraph, type Selection, isTouch } from "./graph-view";
 import { type HomeAssistant, navigate } from "./ha-types";
 import { areaOf, setArea, sortedAreas } from "./areas";
 import { loadHaEditors } from "./load-ha-editors";
@@ -447,8 +447,10 @@ export class SmMachineEditor extends LitElement {
             </button>
           </div>
           <div class="legend">
-            Click a state's <b>+</b> handle, then the state to go to, to add a transition.
-            Double-click to add a state.
+            ${isTouch()
+              ? "Tap a state or a transition to edit it. Press and hold a state to add a transition."
+              : html`Click a state's <b>+</b> handle, then the state to go to, to add a transition.
+                Double-click to add a state.`}
             <span class="key">
               <svg width="26" height="8" viewBox="0 0 26 8" aria-hidden="true">
                 <circle cx="4" cy="4" r="3" />

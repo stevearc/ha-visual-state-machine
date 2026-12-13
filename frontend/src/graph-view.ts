@@ -24,9 +24,11 @@ const MAX_NAME = 24;
 const LABEL_MAX = 28;
 const MIN_ZOOM = 0.2;
 const MAX_ZOOM = 3;
-/** How far (px) a press can move and still count as a click; a long press, before it's a drag instead. */
-const CLICK_SLOP = 4;
-const LONG_PRESS_SLOP = 8;
+/** How far (px) a press can move and still count as a click (or a long press), not a drag. */
+const clickSlop = (ev: PointerEvent) => (ev.pointerType === "mouse" ? 4 : 10);
+
+/** Whether this is mainly used by touch (a phone or tablet), for the wording of hints. */
+export const isTouch = () => matchMedia("(pointer: coarse)").matches;
 
 interface Point {
   x: number;
@@ -378,10 +380,16 @@ export class SmGraph extends LitElement {
     this.drag = undefined;
     this.connecting = undefined;
     const rect = this.getBoundingClientRect();
-    // Keep it inside the canvas (the menu is about 200 x 130).
-    const x = Math.min(clientX - rect.left, rect.width - 210);
-    const y = Math.min(clientY - rect.top, rect.height - 140);
-    this.menu = { id: s.id, x: Math.max(4, x), y: Math.max(4, y) };
+    this.menu = { id: s.id, x: clientX - rect.left, y: clientY - rect.top };
+  }
+
+  /** Move the menu inside the canvas, once it's rendered and has a size. */
+  private placeMenu(): void {
+    const box = this.renderRoot.querySelector<HTMLElement>(".menu");
+    if (!this.menu || !box) return;
+    const x = Math.max(4, Math.min(this.menu.x, this.clientWidth - box.offsetWidth - 4));
+    const y = Math.max(4, Math.min(this.menu.y, this.clientHeight - box.offsetHeight - 4));
+    if (x !== this.menu.x || y !== this.menu.y) this.menu = { ...this.menu, x, y };
   }
 
   private onContextMenu(ev: MouseEvent, s: StateDef): void {
@@ -462,10 +470,10 @@ export class SmGraph extends LitElement {
 
   private onMove(ev: PointerEvent): void {
     const lp = this.longPress;
-    if (lp && distance(lp.startX, lp.startY, ev.clientX, ev.clientY) >= LONG_PRESS_SLOP) this.cancelLongPress();
+    if (lp && distance(lp.startX, lp.startY, ev.clientX, ev.clientY) >= clickSlop(ev)) this.cancelLongPress();
     const c = this.connecting;
     if (c) {
-      const moved = c.moved || distance(c.startX, c.startY, ev.clientX, ev.clientY) >= CLICK_SLOP;
+      const moved = c.moved || distance(c.startX, c.startY, ev.clientX, ev.clientY) >= clickSlop(ev);
       this.connecting = { ...c, to: this.toWorld(ev.clientX, ev.clientY), moved };
     }
     const d = this.drag;
@@ -477,7 +485,7 @@ export class SmGraph extends LitElement {
         y: d.viewY + ev.clientY - d.startY,
       };
     } else if (d.kind === "node") {
-      if (!d.moved && distance(d.startX, d.startY, ev.clientX, ev.clientY) < CLICK_SLOP) return;
+      if (!d.moved && distance(d.startX, d.startY, ev.clientX, ev.clientY) < clickSlop(ev)) return;
       d.moved = true;
       const p = this.toWorld(ev.clientX, ev.clientY);
       this.dragPos = { id: d.id, x: Math.round(p.x - d.offX), y: Math.round(p.y - d.offY) };
@@ -494,7 +502,7 @@ export class SmGraph extends LitElement {
     }
     if (!d) return;
     if (d.kind === "pan") {
-      if (distance(d.startX, d.startY, ev.clientX, ev.clientY) < CLICK_SLOP) {
+      if (distance(d.startX, d.startY, ev.clientX, ev.clientY) < clickSlop(ev)) {
         this.fire("select", { selection: null });
       }
     } else if (d.kind === "node") {
@@ -533,7 +541,7 @@ export class SmGraph extends LitElement {
       return;
     }
     // A click on the background cancels; dragging it pans and carries on.
-    const panned = d?.kind === "pan" && distance(d.startX, d.startY, ev.clientX, ev.clientY) >= CLICK_SLOP;
+    const panned = d?.kind === "pan" && distance(d.startX, d.startY, ev.clientX, ev.clientY) >= clickSlop(ev);
     if (!panned) this.connecting = undefined;
   }
 
@@ -561,6 +569,7 @@ export class SmGraph extends LitElement {
   }
 
   protected updated(changed: Map<string, unknown>): void {
+    if (changed.has("menu")) this.placeMenu();
     if (changed.has("selection") && this.selection && this.fitted) this.revealSelection();
   }
 
@@ -606,9 +615,13 @@ export class SmGraph extends LitElement {
       </svg>
       ${this.machine.states.length
         ? nothing
-        : html`<div class="hint">Double-click to add a state</div>`}
+        : html`<div class="hint">${isTouch() ? "Tap + State to add a state" : "Double-click to add a state"}</div>`}
       ${this.connecting && !this.connecting.held
-        ? html`<div class="connect-hint">Click the state the transition goes to · Esc to cancel</div>`
+        ? html`<div class="connect-hint">
+            ${isTouch()
+              ? "Tap the state the transition goes to, or elsewhere to cancel"
+              : "Click the state the transition goes to · Esc to cancel"}
+          </div>`
         : nothing}
       ${this.renderMenu()}
     `;
@@ -861,7 +874,9 @@ export class SmGraph extends LitElement {
       background-image: radial-gradient(var(--divider-color) 1px, transparent 1px);
       background-size: 20px 20px;
       touch-action: none;
+      -webkit-user-select: none; /* Safari: a long press would select text */
       user-select: none;
+      -webkit-touch-callout: none;
       /* Check-on-enter transitions: a muted purple, starting at a hollow circle. */
       --sm-on-enter-color: var(--purple-color, #926bc7);
       /* Transitions just taken (see flash()). */
@@ -938,6 +953,13 @@ export class SmGraph extends LitElement {
     .node.connect-source .handle {
       opacity: 1;
     }
+    /* Fingers don't hover, which is what shows a handle, so a tap near a state's edge would start a
+       transition by accident. There, the menu (long press) and the side panel add them. */
+    @media (pointer: coarse) {
+      .node:not(.selected, .connect-source) .handle {
+        display: none;
+      }
+    }
     /* While connecting: every state it could go to is outlined; the one under the pointer, solidly. */
     svg.connecting {
       cursor: crosshair;
@@ -959,6 +981,7 @@ export class SmGraph extends LitElement {
     .menu {
       position: absolute;
       z-index: 2;
+      width: max-content;
       min-width: 200px;
       padding: 4px 0;
       border-radius: 8px;
@@ -1007,6 +1030,16 @@ export class SmGraph extends LitElement {
       pointer-events: none;
       white-space: nowrap;
     }
+    @media (max-width: 600px) {
+      .connect-hint {
+        top: 64px; /* below the editor's buttons */
+        box-sizing: border-box;
+        width: max-content;
+        max-width: calc(100% - 24px);
+        white-space: normal;
+        text-align: center;
+      }
+    }
     .handle circle {
       fill: var(--primary-color);
     }
@@ -1030,6 +1063,13 @@ export class SmGraph extends LitElement {
       fill: none;
       stroke: transparent;
       stroke-width: 14;
+    }
+    @media (pointer: coarse) {
+      /* As wide on screen however far it's zoomed out. */
+      .edge .hit {
+        stroke-width: 28;
+        vector-effect: non-scaling-stroke;
+      }
     }
     .edge .line {
       fill: none;
