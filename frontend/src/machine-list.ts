@@ -209,9 +209,10 @@ export class SmMachineList extends LitElement {
         }}
       >
         <ha-icon icon="mdi:state-machine"></ha-icon>
+        <div class="main">
         <div class="info">
           <div class="name">${m.name}</div>
-          <div class="muted">
+          <div class="muted about">
             ${m.states} state${m.states === 1 ? "" : "s"}, ${m.transitions}
             transition${m.transitions === 1 ? "" : "s"} · ${m.entity_id ?? ""}
           </div>
@@ -226,6 +227,7 @@ export class SmMachineList extends LitElement {
           : current && current !== "unknown" && current !== "unavailable"
             ? html`<span class="badge ${off ? "dim" : ""}">${current}</span>`
             : nothing}
+        </div>
         <ha-icon class="chevron" icon="mdi:chevron-right"></ha-icon>
       </a>
       <sm-popup class="row-menu" align="end">
@@ -341,6 +343,13 @@ export class SmMachineList extends LitElement {
       .machine > ha-icon {
         color: var(--state-icon-color, var(--secondary-text-color));
       }
+      .main {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        align-items: center;
+        gap: 16px;
+      }
       .info {
         flex: 1;
         min-width: 0;
@@ -375,6 +384,35 @@ export class SmMachineList extends LitElement {
       }
       .chevron {
         color: var(--secondary-text-color);
+      }
+      @media (max-width: 600px) {
+        .new {
+          flex-wrap: wrap;
+        }
+        .new input {
+          flex-basis: 100%;
+        }
+        .import-actions {
+          flex-wrap: wrap;
+        }
+        .import-actions label {
+          flex-basis: 100%;
+          justify-content: center;
+          box-sizing: border-box;
+        }
+        /* The badges go below the name, rather than squeezing it. */
+        .main {
+          flex-wrap: wrap;
+          gap: 6px;
+        }
+        .info {
+          flex-basis: 100%;
+        }
+        .about {
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
       }
     `,
   ];
