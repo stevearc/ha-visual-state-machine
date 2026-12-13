@@ -122,6 +122,12 @@ export class SmInfo extends LitElement {
       cursor: help;
       --mdc-icon-size: 18px;
     }
+    @media (pointer: coarse) {
+      button {
+        padding: 11px;
+        margin: -11px -8px;
+      }
+    }
     button:hover,
     button:focus-visible {
       color: var(--primary-color);

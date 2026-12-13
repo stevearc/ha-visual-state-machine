@@ -1304,6 +1304,17 @@ export class SmMachineEditor extends LitElement {
         cursor: pointer;
         font: inherit;
       }
+      @media (pointer: coarse) {
+        .check-row {
+          margin-top: 4px;
+        }
+        .check-row > sm-info:not([wrap]) {
+          margin-top: 8px; /* as .check's padding */
+        }
+        .link {
+          min-height: 44px;
+        }
+      }
       .link:hover {
         background: var(--secondary-background-color);
       }

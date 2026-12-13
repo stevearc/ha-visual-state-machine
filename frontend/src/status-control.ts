@@ -300,6 +300,20 @@ export class SmStatusControl extends LitElement {
         gap: 6px;
         font-size: 14px;
       }
+      @media (pointer: coarse) {
+        .status {
+          height: 40px;
+          border-radius: 20px;
+        }
+        .choice {
+          min-height: 36px;
+        }
+        .choice input {
+          width: 18px;
+          height: 18px;
+          margin: 0;
+        }
+      }
       .duration {
         align-self: stretch;
       }

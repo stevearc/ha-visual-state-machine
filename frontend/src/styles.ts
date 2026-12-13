@@ -131,6 +131,28 @@ export const sharedStyles = css`
     flex: none;
     margin: 2px 0 0;
   }
+  /* Fingers need bigger targets than a mouse does. */
+  @media (pointer: coarse) {
+    .btn {
+      height: 40px;
+      border-radius: 20px;
+    }
+    /* iOS zooms in on focusing anything smaller. */
+    .field input,
+    .field select,
+    input.text,
+    textarea.text {
+      font-size: 16px;
+    }
+    .check {
+      padding: 8px 0;
+    }
+    .check input {
+      width: 18px;
+      height: 18px;
+      margin-top: 0;
+    }
+  }
 `;
 
 /** Items in a menu: a popup's, or the graph's context menu (a `.menu` box). */
@@ -174,5 +196,11 @@ export const menuStyles = css`
     height: 1px;
     margin: 4px 0;
     background: var(--divider-color);
+  }
+  @media (pointer: coarse) {
+    .menu-item {
+      min-height: 44px;
+      font-size: 15px;
+    }
   }
 `;

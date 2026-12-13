@@ -388,6 +388,11 @@ export class SmTraceRuns extends LitElement {
         cursor: pointer;
         --mdc-icon-size: 18px;
       }
+      @media (pointer: coarse) {
+        .run {
+          min-height: 44px;
+        }
+      }
       .run:last-child {
         border-bottom: none;
       }
