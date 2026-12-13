@@ -67,6 +67,30 @@ function navigationTarget(ev: MouseEvent): URL | undefined {
   return url;
 }
 
+/** What the side panel shows: the first of these that's set, or, with none, it's closed. */
+interface View {
+  traceRun?: string;
+  showActivity: boolean;
+  selection: Selection;
+}
+
+const CLOSED: View = { showActivity: false, selection: null };
+const isOpen = (v: View) => !!(v.traceRun || v.showActivity || v.selection);
+
+/**
+ * On a narrow screen the side panel covers the page, so the browser's Back should close it (or return to
+ * what it showed before) rather than leave the page. Each view is therefore a history entry at the same
+ * URL, with this in its state; depth counts them, with 0 the page itself. HA's dialogs do the same, and
+ * keep what's in the state of the entry they open over.
+ */
+interface ViewEntry {
+  machineId: string;
+  depth: number;
+  view: View;
+}
+
+const viewEntry = (state = history.state): ViewEntry | undefined => state?.smView;
+
 @customElement("sm-machine-editor")
 export class SmMachineEditor extends LitElement {
   @property({ attribute: false }) hass!: HomeAssistant;
@@ -119,6 +143,7 @@ export class SmMachineEditor extends LitElement {
     document.addEventListener("visibilitychange", this.onVisibilityChange);
     // Capturing, to see a click on a link (HA's sidebar, say) before HA's own handler navigates.
     window.addEventListener("click", this.onNavigationClick, true);
+    window.addEventListener("popstate", this.onPopState);
     // Only if this element is put back after being detached: the first time, load() starts watching instead.
     // (After its tab was hidden for a while, HA makes a new element, which loads the machine again.)
     if (this.machine) this.watch();
@@ -132,6 +157,7 @@ export class SmMachineEditor extends LitElement {
     document.removeEventListener("visibilitychange", this.onVisibilityChange);
     this.keepDraft();
     window.removeEventListener("click", this.onNavigationClick, true);
+    window.removeEventListener("popstate", this.onPopState);
     this.unwatch();
   }
 
@@ -174,6 +200,66 @@ export class SmMachineEditor extends LitElement {
     this.restored = undefined;
   }
 
+  // --- what the side panel shows ---
+
+  private get view(): View {
+    return { traceRun: this.traceRun, showActivity: this.showActivity, selection: this.selection };
+  }
+
+  private applyView({ traceRun, showActivity, selection }: View): void {
+    const m = this.machine;
+    // Going back or forward may lead to something deleted since.
+    const exists =
+      selection?.id === ANY_STATE ||
+      (selection?.kind === "state" ? m?.states : m?.transitions)?.some((x) => x.id === selection?.id);
+    this.selection = exists ? selection : null;
+    this.showActivity = showActivity;
+    this.traceRun = traceRun;
+  }
+
+  private show(view: View): void {
+    if (!isOpen(view)) {
+      this.closePanel();
+      return;
+    }
+    const changed = JSON.stringify(view) !== JSON.stringify(this.view);
+    this.applyView(view);
+    if (changed && this.narrow) this.pushView();
+  }
+
+  private pushView(): void {
+    const entry = (depth: number, view: View) => ({ smView: { machineId: this.machineId, depth, view } });
+    let depth = viewEntry()?.depth;
+    if (depth === undefined) {
+      depth = 0;
+      history.replaceState({ ...history.state, ...entry(0, CLOSED) }, "");
+    }
+    history.pushState(entry(depth + 1, this.view), "");
+  }
+
+  /** Closes the side panel, and drops its history entries: wait for that before navigating elsewhere. */
+  private async closePanel(): Promise<void> {
+    this.applyView(CLOSED);
+    const depth = viewEntry()?.depth;
+    if (!depth) return;
+    await new Promise((resolve) => {
+      window.addEventListener("popstate", resolve, { once: true });
+      history.go(-depth);
+    });
+  }
+
+  /** Back to what the panel showed before, if that's in the history; else to `otherwise`. */
+  private previousView(otherwise: View): void {
+    if (viewEntry()?.depth) history.back();
+    else this.show(otherwise);
+  }
+
+  private onPopState = (ev: PopStateEvent) => {
+    // Other entries are those of HA's dialogs, over this one.
+    const entry = viewEntry(ev.state);
+    if (entry?.machineId === this.machineId) this.applyView(entry.view);
+  };
+
   /** Follows the running machine: for the activity panel, and so the graph can flash transitions. */
   private unsubscribe?: Promise<() => Promise<void>>;
 
@@ -206,6 +292,8 @@ export class SmMachineEditor extends LitElement {
 
   protected willUpdate(changed: Map<string, unknown>): void {
     if (changed.has("machineId")) this.load();
+    // Turning a phone upright with the panel open: now it covers the page.
+    if (changed.has("narrow") && this.narrow && isOpen(this.view) && !viewEntry()?.depth) this.pushView();
   }
 
   private async load(): Promise<void> {
@@ -230,6 +318,9 @@ export class SmMachineEditor extends LitElement {
       this.machine = res.machine;
       this.setSaved(res.machine);
       this.restoreDraft();
+      // After a reload, or after HA removed and remade the page (see drafts.ts).
+      const entry = viewEntry();
+      if (entry?.machineId === machineId) this.applyView(entry.view);
       this.entityId = res.entity_id;
       if (this.isConnected) this.watch();
     } catch (err) {
@@ -260,6 +351,10 @@ export class SmMachineEditor extends LitElement {
   }
 
   private back(): void {
+    if (this.narrow && isOpen(this.view)) {
+      this.previousView(CLOSED);
+      return;
+    }
     if (this.dirty) {
       if (!confirm("Discard unsaved changes?")) return;
       this.discard();
@@ -270,6 +365,7 @@ export class SmMachineEditor extends LitElement {
   private async duplicate(): Promise<void> {
     try {
       const res = await duplicateMachine(this.hass, this.machine!.id);
+      await this.closePanel();
       navigate(editPath(res.machine.id));
     } catch (err) {
       this.error = `Couldn't duplicate it: ${errorMessage(err)}`;
@@ -289,6 +385,7 @@ export class SmMachineEditor extends LitElement {
     try {
       await deleteMachine(this.hass, this.machine.id);
       this.setSaved(this.machine); // nothing left to lose
+      await this.closePanel();
       navigate(PANEL_PATH, true);
     } catch (err) {
       this.error = errorMessage(err);
@@ -366,7 +463,7 @@ export class SmMachineEditor extends LitElement {
       transitions: m.transitions.filter((t) => t.from !== id && t.to !== id),
       initial_state: m.initial_state === id ? (states[0]?.id ?? null) : m.initial_state,
     });
-    this.selection = null;
+    this.closePanel();
   }
 
   private addTransition(from: string, to: string): void {
@@ -386,7 +483,7 @@ export class SmMachineEditor extends LitElement {
 
   private deleteTransition(id: string): void {
     this.patch({ transitions: this.machine!.transitions.filter((t) => t.id !== id) });
-    this.selection = null;
+    this.closePanel();
   }
 
   // --- rendering ---
@@ -413,7 +510,14 @@ export class SmMachineEditor extends LitElement {
             ${this.restored.conflict
               ? "Restored your unsaved changes, but this state machine was also changed elsewhere. Saving replaces those changes with yours."
               : "Restored your unsaved changes."}
-            <button slot="action" class="btn" @click=${this.discard}>Discard</button>
+            <button
+              slot="action"
+              class="btn"
+              @click=${() => {
+                this.discard();
+                this.closePanel();
+              }}
+            >Discard</button>
           </ha-alert>`
         : nothing}
       ${runError && !this.dirty
@@ -460,7 +564,7 @@ export class SmMachineEditor extends LitElement {
             </span>
           </div>
         </div>
-        ${this.selection || this.showActivity || this.traceRun ? this.renderSidePanel() : nothing}
+        ${isOpen(this.view) ? this.renderSidePanel() : nothing}
       </div>
     `;
   }
@@ -569,15 +673,11 @@ export class SmMachineEditor extends LitElement {
 
   /** Select something on the graph and show its details. */
   private select(selection: Selection): void {
-    this.selection = selection;
-    this.traceRun = undefined;
-    if (selection) this.showActivity = false;
+    this.show({ selection, showActivity: !selection && this.showActivity });
   }
 
   private toggleActivity(): void {
-    this.showActivity = !this.showActivity || !!this.traceRun;
-    this.traceRun = undefined;
-    this.selection = null;
+    this.show({ ...CLOSED, showActivity: !this.showActivity || !!this.traceRun });
   }
 
   private renderSidePanel() {
@@ -587,7 +687,7 @@ export class SmMachineEditor extends LitElement {
           .hass=${this.hass}
           .machine=${this.machine!}
           .runId=${this.traceRun}
-          @back=${() => (this.traceRun = undefined)}
+          @back=${() => this.previousView({ ...this.view, traceRun: undefined })}
           @select-run=${(ev: CustomEvent) => (this.traceRun = ev.detail.runId)}
         ></sm-trace>`
       : this.showActivity
@@ -596,25 +696,26 @@ export class SmMachineEditor extends LitElement {
           .machine=${this.machine!}
           .entries=${this.activity}
           .error=${this.activityError}
-          @select=${(ev: CustomEvent) => (this.selection = ev.detail.selection)}
+          @select=${(ev: CustomEvent) => {
+            // Selects it on the graph next to the log, or if the log covers that, shows its details.
+            if (this.narrow) this.select(ev.detail.selection);
+            else this.show({ ...this.view, selection: ev.detail.selection });
+          }}
         ></sm-activity>`
       : sel.kind === "transition"
         ? this.renderTransitionPanel(this.machine!.transitions.find((t) => t.id === sel.id))
         : sel.id === ANY_STATE
           ? this.renderAnyStatePanel()
           : this.renderStatePanel(this.machine!.states.find((s) => s.id === sel.id));
-    return html`<div class="side" @show-trace=${(ev: CustomEvent) => (this.traceRun = ev.detail.runId)}>
-      <button
-        class="icon-btn close"
-        title="Close"
-        @click=${() => {
-          this.selection = null;
-          this.traceRun = undefined;
-          this.showActivity = false;
-        }}
-      >
-        <ha-icon icon="mdi:close"></ha-icon>
-      </button>
+    return html`<div
+      class="side"
+      @show-trace=${(ev: CustomEvent) => this.show({ ...this.view, traceRun: ev.detail.runId })}
+    >
+      <div class="close-row">
+        <button class="icon-btn close" title="Close" @click=${this.closePanel}>
+          <ha-icon icon="mdi:close"></ha-icon>
+        </button>
+      </div>
       ${content}
     </div>`;
   }
@@ -768,7 +869,7 @@ export class SmMachineEditor extends LitElement {
     const other = stateName(this.machine!, dir === "out" ? t.to : t.from);
     return html`<button
       class="link"
-      @click=${() => (this.selection = { kind: "transition", id: t.id })}
+      @click=${() => this.select({ kind: "transition", id: t.id })}
     >
       <ha-icon icon=${dir === "out" ? "mdi:arrow-right" : "mdi:arrow-left"}></ha-icon>
       <b>${other}</b>
@@ -1080,11 +1181,23 @@ export class SmMachineEditor extends LitElement {
       .toolbar-btn.active {
         background: rgba(127, 127, 127, 0.18);
       }
+      /* Takes no space, and stays in reach while the panel scrolls. */
+      .close-row {
+        position: sticky;
+        top: 0;
+        z-index: 3;
+        height: 0;
+        display: flex;
+        justify-content: flex-end;
+      }
       .close {
-        position: absolute;
-        top: 8px;
-        right: 8px;
+        flex: none;
+        margin: -8px -8px 0 0;
+        background: var(--card-background-color);
         color: var(--secondary-text-color);
+      }
+      .close:hover {
+        background: var(--secondary-background-color);
       }
       .kind {
         margin-bottom: 12px;
