@@ -540,6 +540,78 @@ try {
     await tab.close();
   }
 
+  console.log("on a phone");
+  {
+    const phone = await browser.newContext({ viewport: { width: 360, height: 740 }, isMobile: true, hasTouch: true });
+    const p = await phone.newPage();
+    p.on("pageerror", (e) => errors.push(e.message));
+    p.on("dialog", (d) => d.accept());
+    await p.addInitScript((t) => localStorage.setItem("hassTokens", JSON.stringify(t)), tokens);
+    const fits = () => p.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
+    const path = () => new URL(p.url()).pathname;
+    const editing = `/state-machines/edit/${machineId}`;
+    const side = p.locator("sm-machine-editor .side");
+    const showing = (kind) => side.locator(".kind", { hasText: kind }).waitFor({ timeout: 3000 });
+    const closed = () => side.waitFor({ state: "detached", timeout: 3000 });
+    const tapState = async (name) => {
+      const box = p.locator("sm-graph g.node", { has: p.locator(`text="${name}"`) }).locator("rect").first();
+      const at = await center(box);
+      await p.touchscreen.tap(at.x, at.y);
+    };
+
+    await p.goto(`${base}/state-machines`);
+    await p.locator("sm-machine-list .machine").first().waitFor();
+    check(await fits(), "the list fits the width");
+    await p.locator(`sm-machine-list .machine[href$="${machineId}"]`).tap();
+    await p.locator("sm-graph g.node").first().waitFor();
+    check(await fits(), "the editor fits the width");
+    const save = await p.locator("sm-machine-editor .toolbar .save").boundingBox();
+    check(save.x + save.width <= 360, "with Save in view");
+
+    await p.locator("sm-status-control .status").tap();
+    const hours = durationField(p.locator("sm-status-control .panel"), "hours");
+    await hours.tap();
+    await p.setViewportSize({ width: 360, height: 420 }); // the keyboard opens
+    await p.waitForTimeout(300);
+    check(await hours.evaluate((e) => e.matches(":focus")), "the lock duration stays focused as the keyboard opens");
+    const box = await p.locator("sm-status-control .panel").boundingBox();
+    check(box.x >= 0 && box.x + box.width <= 360, "its popup fits the width");
+    await hours.fill("2");
+    await p.locator("sm-status-control .panel button", { hasText: "Lock" }).tap();
+    await p.locator("sm-status-control .status.locked").waitFor({ timeout: 3000 });
+    check(Math.abs(new Date(attrs().locked_until) - Date.now() - 7_200_000) < 10_000, "locked for 2 hours");
+    ws({ type: "call_service", domain: "state_machine", service: "unlock", service_data: { entity_id } });
+    await p.setViewportSize({ width: 360, height: 740 });
+
+    await tapState("Idle");
+    await showing("State");
+    await p.goBack();
+    await closed();
+    check(path() === editing, "Back closes a state's panel, staying on the page");
+    await tapState("Idle");
+    await showing("State");
+    await side.locator(".link").first().tap();
+    await showing("Transition");
+    await p.goBack();
+    await showing("State");
+    check(true, "Back from a transition opened from a state returns to the state");
+    await p.reload();
+    await showing("State");
+    check(true, "reloading the page keeps the panel");
+    await p.locator("sm-machine-editor .toolbar .back").tap();
+    await closed();
+    check(path() === editing, "the toolbar's arrow closes it too");
+    await tapState("Idle");
+    await side.locator(".link").first().tap();
+    await showing("Transition");
+    await side.locator(".close").tap();
+    await closed();
+    await p.goBack();
+    await p.waitForURL(/\/state-machines$/);
+    check(true, "after closing it with X, Back leaves the page at once");
+    await phone.close();
+  }
+
   console.log("delete from the editor");
   await page.locator('.toolbar sm-popup .icon-btn[title="More"]').click();
   await page.locator(".toolbar sm-popup .menu-item", { hasText: "Delete" }).click();
